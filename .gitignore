@@ -1,0 +1,4 @@
+*.tgz
+*.jar
+logs/
+target/
