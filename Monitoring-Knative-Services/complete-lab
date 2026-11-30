@@ -1,0 +1,535 @@
+Lab 3: Monitoring Knative Services
+Objectives
+By the end of this lab, students will be able to:
+
+Set up and configure Prometheus for monitoring Knative services
+Deploy and configure Grafana for visualizing Knative metrics
+Create custom dashboards to monitor service health and performance
+Analyze key Knative service metrics including request rates, response times, and scaling behavior
+Implement alerting rules for proactive monitoring
+Troubleshoot common monitoring issues in Knative environments
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with Knative Serving fundamentals
+Knowledge of YAML configuration files
+Basic command-line interface experience
+Understanding of HTTP protocols and web services
+Previous completion of Knative installation and basic service deployment
+Required Knowledge Areas
+Container orchestration concepts
+Microservices architecture principles
+Basic networking concepts
+Understanding of metrics and monitoring fundamentals
+Lab Environment Setup
+Al Nafi Cloud Machines: This lab uses Al Nafi's pre-configured Linux-based cloud machines. Simply click Start Lab to access your environment. No need to build your own VM or install additional software - everything is ready to use.
+
+Your cloud machine includes:
+
+Kubernetes cluster with Knative installed
+kubectl configured and ready
+All necessary networking configured
+Internet access for downloading monitoring components
+Task 1: Setting Up Prometheus for Knative Monitoring
+Subtask 1.1: Install Prometheus Operator
+First, we'll install the Prometheus Operator which simplifies the deployment and management of Prometheus instances.
+
+# Create monitoring namespace
+kubectl create namespace monitoring
+
+# Add Prometheus community Helm repository
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+
+# Install Prometheus Operator
+helm install prometheus-operator prometheus-community/kube-prometheus-stack \
+  --namespace monitoring \
+  --set prometheus.prometheusSpec.serviceMonitorSelectorNilUsesHelmValues=false \
+  --set prometheus.prometheusSpec.podMonitorSelectorNilUsesHelmValues=false
+Subtask 1.2: Verify Prometheus Installation
+Check that all Prometheus components are running correctly:
+
+# Check all pods in monitoring namespace
+kubectl get pods -n monitoring
+
+# Verify Prometheus service
+kubectl get svc -n monitoring | grep prometheus
+
+# Check if Prometheus is accessible
+kubectl port-forward -n monitoring svc/prometheus-operator-kube-p-prometheus 9090:9090 &
+Subtask 1.3: Configure Knative Metrics Collection
+Enable metrics collection for Knative services by configuring the observability settings:
+
+# Create Knative observability configuration
+cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: config-observability
+  namespace: knative-serving
+data:
+  metrics.backend-destination: prometheus
+  metrics.request-metrics-backend-destination: prometheus
+  metrics.allow-stackdriver-custom-metrics: "false"
+  profiling.enable: "false"
+EOF
+Subtask 1.4: Create ServiceMonitor for Knative
+Create a ServiceMonitor to tell Prometheus how to scrape Knative metrics:
+
+cat <<EOF | kubectl apply -f -
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: knative-serving-metrics
+  namespace: monitoring
+  labels:
+    app: knative-serving
+spec:
+  selector:
+    matchLabels:
+      app: controller
+  namespaceSelector:
+    matchNames:
+    - knative-serving
+  endpoints:
+  - port: http-metrics
+    interval: 30s
+    path: /metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: knative-activator-metrics
+  namespace: monitoring
+  labels:
+    app: knative-activator
+spec:
+  selector:
+    matchLabels:
+      app: activator
+  namespaceSelector:
+    matchNames:
+    - knative-serving
+  endpoints:
+  - port: http-metrics
+    interval: 30s
+    path: /metrics
+EOF
+Task 2: Setting Up Grafana for Visualization
+Subtask 2.1: Access Grafana Dashboard
+Grafana was installed as part of the Prometheus stack. Let's access it:
+
+# Get Grafana admin password
+kubectl get secret -n monitoring prometheus-operator-grafana -o jsonpath="{.data.admin-password}" | base64 --decode
+
+# Port forward to access Grafana
+kubectl port-forward -n monitoring svc/prometheus-operator-grafana 3000:80 &
+Note: Access Grafana at http://localhost:3000 with username admin and the password retrieved above.
+
+Subtask 2.2: Configure Prometheus Data Source
+The Prometheus data source should be automatically configured. Verify it:
+
+Login to Grafana
+Go to Configuration > Data Sources
+Verify Prometheus is listed and accessible
+Test the connection
+Subtask 2.3: Import Knative Dashboard
+Create a comprehensive Knative monitoring dashboard:
+
+# Create Knative dashboard configuration
+cat <<EOF > knative-dashboard.json
+{
+  "dashboard": {
+    "id": null,
+    "title": "Knative Services Monitoring",
+    "tags": ["knative"],
+    "timezone": "browser",
+    "panels": [
+      {
+        "id": 1,
+        "title": "Request Rate",
+        "type": "graph",
+        "targets": [
+          {
+            "expr": "sum(rate(revision_request_count[5m])) by (service_name)",
+            "legendFormat": "{{service_name}}"
+          }
+        ],
+        "yAxes": [
+          {
+            "label": "Requests/sec"
+          }
+        ],
+        "gridPos": {
+          "h": 8,
+          "w": 12,
+          "x": 0,
+          "y": 0
+        }
+      },
+      {
+        "id": 2,
+        "title": "Response Time",
+        "type": "graph",
+        "targets": [
+          {
+            "expr": "histogram_quantile(0.95, sum(rate(revision_request_latencies_bucket[5m])) by (le, service_name))",
+            "legendFormat": "95th percentile - {{service_name}}"
+          }
+        ],
+        "yAxes": [
+          {
+            "label": "Milliseconds"
+          }
+        ],
+        "gridPos": {
+          "h": 8,
+          "w": 12,
+          "x": 12,
+          "y": 0
+        }
+      },
+      {
+        "id": 3,
+        "title": "Active Pods",
+        "type": "graph",
+        "targets": [
+          {
+            "expr": "sum(autoscaler_actual_pods) by (service_name)",
+            "legendFormat": "{{service_name}}"
+          }
+        ],
+        "gridPos": {
+          "h": 8,
+          "w": 24,
+          "x": 0,
+          "y": 8
+        }
+      }
+    ],
+    "time": {
+      "from": "now-1h",
+      "to": "now"
+    },
+    "refresh": "5s"
+  }
+}
+EOF
+Import this dashboard through Grafana UI:
+
+Go to Dashboards > Import
+Copy and paste the JSON content
+Click Load and then Import
+Task 3: Deploying Sample Knative Service for Monitoring
+Subtask 3.1: Create Sample Service
+Deploy a sample service to generate metrics:
+
+cat <<EOF | kubectl apply -f -
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: hello-monitoring
+  namespace: default
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "10"
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        env:
+        - name: TARGET
+          value: "Monitoring Lab"
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+EOF
+Subtask 3.2: Generate Load for Testing
+Create a load generator to produce metrics:
+
+# Get service URL
+SERVICE_URL=$(kubectl get ksvc hello-monitoring -o jsonpath='{.status.url}')
+
+# Create load generator script
+cat <<EOF > load-generator.sh
+#!/bin/bash
+echo "Generating load to: \$SERVICE_URL"
+for i in {1..1000}; do
+  curl -s \$SERVICE_URL > /dev/null
+  sleep 0.1
+done
+EOF
+
+chmod +x load-generator.sh
+
+# Run load generator in background
+SERVICE_URL=$SERVICE_URL ./load-generator.sh &
+Task 4: Reviewing Service Health and Performance Metrics
+Subtask 4.1: Access Prometheus Metrics
+View raw metrics in Prometheus:
+
+Access Prometheus at http://localhost:9090
+Go to Graph tab
+Try these queries:
+# Request rate per service
+sum(rate(revision_request_count[5m])) by (service_name)
+
+# 95th percentile response time
+histogram_quantile(0.95, sum(rate(revision_request_latencies_bucket[5m])) by (le, service_name))
+
+# Current number of pods
+sum(autoscaler_actual_pods) by (service_name)
+
+# Error rate
+sum(rate(revision_request_count{response_code_class!="2xx"}[5m])) by (service_name)
+Subtask 4.2: Analyze Key Metrics in Grafana
+Open your Knative dashboard in Grafana and observe:
+
+Request Rate Panel:
+
+Shows requests per second for each service
+Helps identify traffic patterns and load distribution
+Response Time Panel:
+
+Displays 95th percentile response times
+Critical for understanding user experience
+Active Pods Panel:
+
+Shows current pod count per service
+Indicates autoscaling behavior
+Subtask 4.3: Understanding Knative-Specific Metrics
+Key metrics to monitor for Knative services:
+
+Revision Metrics:
+
+# View available revision metrics
+kubectl port-forward -n knative-serving svc/controller 9090:9090 &
+curl http://localhost:9090/metrics | grep revision_
+Important Metrics:
+
+revision_request_count: Total number of requests
+revision_request_latencies: Request latency histograms
+autoscaler_actual_pods: Current pod count
+autoscaler_desired_pods: Desired pod count
+autoscaler_panic_mode: Whether autoscaler is in panic mode
+Subtask 4.4: Create Custom Alerts
+Set up alerting rules for critical conditions:
+
+cat <<EOF | kubectl apply -f -
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: knative-alerts
+  namespace: monitoring
+  labels:
+    prometheus: kube-prometheus
+    role: alert-rules
+spec:
+  groups:
+  - name: knative.rules
+    rules:
+    - alert: KnativeServiceHighErrorRate
+      expr: sum(rate(revision_request_count{response_code_class!="2xx"}[5m])) by (service_name) / sum(rate(revision_request_count[5m])) by (service_name) > 0.1
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "High error rate for Knative service {{ \$labels.service_name }}"
+        description: "Service {{ \$labels.service_name }} has error rate above 10% for more than 5 minutes"
+    
+    - alert: KnativeServiceHighLatency
+      expr: histogram_quantile(0.95, sum(rate(revision_request_latencies_bucket[5m])) by (le, service_name)) > 1000
+      for: 5m
+      labels:
+        severity: warning
+      annotations:
+        summary: "High latency for Knative service {{ \$labels.service_name }}"
+        description: "Service {{ \$labels.service_name }} has 95th percentile latency above 1000ms"
+EOF
+Task 5: Advanced Monitoring Configuration
+Subtask 5.1: Enable Request Tracing
+Configure distributed tracing for detailed request analysis:
+
+# Install Jaeger for tracing
+kubectl create namespace observability
+kubectl apply -f https://github.com/jaegertracing/jaeger-operator/releases/download/v1.41.0/jaeger-operator.yaml -n observability
+
+# Wait for operator to be ready
+kubectl wait --for=condition=available --timeout=300s deployment/jaeger-operator -n observability
+
+# Create Jaeger instance
+cat <<EOF | kubectl apply -f -
+apiVersion: jaegertracing.io/v1
+kind: Jaeger
+metadata:
+  name: jaeger
+  namespace: observability
+spec:
+  strategy: allInOne
+  allInOne:
+    image: jaegertracing/all-in-one:latest
+    options:
+      log-level: debug
+  storage:
+    type: memory
+    options:
+      memory:
+        max-traces: 100000
+  ingress:
+    enabled: false
+EOF
+Subtask 5.2: Configure Knative for Tracing
+Enable tracing in Knative configuration:
+
+cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: config-tracing
+  namespace: knative-serving
+data:
+  backend: jaeger
+  jaeger-endpoint: http://jaeger-collector.observability.svc.cluster.local:14268/api/traces
+  debug: "true"
+  sample-rate: "1.0"
+EOF
+Subtask 5.3: Monitor Cold Start Performance
+Create queries to monitor cold start behavior:
+
+# Cold start latency
+histogram_quantile(0.95, sum(rate(revision_request_latencies_bucket{response_code_class="2xx"}[5m])) by (le, service_name))
+
+# Pod startup time
+increase(autoscaler_actual_pods[1m])
+Troubleshooting Common Issues
+Issue 1: Metrics Not Appearing
+Symptoms: No data in Grafana dashboards
+
+Solutions:
+
+# Check if ServiceMonitor is correctly configured
+kubectl get servicemonitor -n monitoring
+
+# Verify Prometheus targets
+kubectl port-forward -n monitoring svc/prometheus-operator-kube-p-prometheus 9090:9090
+# Go to http://localhost:9090/targets
+
+# Check Knative metrics endpoint
+kubectl get svc -n knative-serving
+kubectl port-forward -n knative-serving svc/controller 9090:9090
+curl http://localhost:9090/metrics
+Issue 2: Grafana Dashboard Not Loading
+Symptoms: Dashboard shows "No data" or errors
+
+Solutions:
+
+# Verify Prometheus data source
+kubectl get svc -n monitoring prometheus-operator-kube-p-prometheus
+
+# Check Grafana logs
+kubectl logs -n monitoring deployment/prometheus-operator-grafana
+
+# Restart Grafana if needed
+kubectl rollout restart deployment/prometheus-operator-grafana -n monitoring
+Issue 3: High Memory Usage
+Symptoms: Monitoring components consuming too much memory
+
+Solutions:
+
+# Reduce retention period
+helm upgrade prometheus-operator prometheus-community/kube-prometheus-stack \
+  --namespace monitoring \
+  --set prometheus.prometheusSpec.retention=7d
+
+# Limit scrape intervals
+# Edit ServiceMonitor to increase interval from 30s to 60s
+Performance Optimization Tips
+Optimize Metric Collection
+# Configure selective metric collection
+cat <<EOF | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: config-observability
+  namespace: knative-serving
+data:
+  metrics.backend-destination: prometheus
+  metrics.request-metrics-backend-destination: prometheus
+  metrics.reporting-period-seconds: "60"
+  profiling.enable: "false"
+EOF
+Resource Management
+# Set resource limits for monitoring components
+helm upgrade prometheus-operator prometheus-community/kube-prometheus-stack \
+  --namespace monitoring \
+  --set prometheus.prometheusSpec.resources.requests.memory=2Gi \
+  --set prometheus.prometheusSpec.resources.limits.memory=4Gi \
+  --set grafana.resources.requests.memory=256Mi \
+  --set grafana.resources.limits.memory=512Mi
+Verification and Testing
+Subtask 6.1: Verify Complete Setup
+Run comprehensive verification:
+
+# Check all monitoring components
+echo "=== Monitoring Components Status ==="
+kubectl get pods -n monitoring
+kubectl get svc -n monitoring
+
+echo "=== Knative Service Status ==="
+kubectl get ksvc hello-monitoring
+
+echo "=== ServiceMonitor Status ==="
+kubectl get servicemonitor -n monitoring
+
+echo "=== PrometheusRule Status ==="
+kubectl get prometheusrule -n monitoring
+Subtask 6.2: Test Monitoring Functionality
+# Generate test traffic
+SERVICE_URL=$(kubectl get ksvc hello-monitoring -o jsonpath='{.status.url}')
+for i in {1..50}; do
+  curl -s $SERVICE_URL
+  sleep 1
+done
+
+# Check metrics are being collected
+kubectl port-forward -n monitoring svc/prometheus-operator-kube-p-prometheus 9090:9090 &
+sleep 5
+curl -s "http://localhost:9090/api/v1/query?query=revision_request_count" | jq .
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Deployed a complete monitoring stack using Prometheus and Grafana for Knative services
+Configured metric collection from Knative components including the controller and activator
+Created custom dashboards to visualize key performance indicators such as request rates, response times, and pod scaling behavior
+Implemented alerting rules for proactive monitoring of service health and performance issues
+Set up distributed tracing with Jaeger for detailed request analysis
+Learned to troubleshoot common monitoring issues and optimize performance
+Why This Matters
+Monitoring Knative services is crucial for:
+
+Performance Optimization: Understanding how your services perform under different loads
+Cost Management: Monitoring scaling behavior to optimize resource usage
+Reliability: Early detection of issues before they impact users
+Capacity Planning: Data-driven decisions about resource allocation
+Compliance: Meeting SLA requirements through continuous monitoring
+Key Takeaways
+Comprehensive Monitoring: Knative requires monitoring at multiple levels - requests, pods, and infrastructure
+Automation: Proper alerting reduces manual intervention and improves response times
+Visualization: Grafana dashboards make complex metrics accessible to both technical and business stakeholders
+Integration: Monitoring works best when integrated with your existing observability stack
+Next Steps
+To further enhance your Knative monitoring capabilities:
+
+Explore custom metrics specific to your application domain
+Implement log aggregation with tools like Fluentd or Fluent Bit
+Set up notification channels for alerts (Slack, email, PagerDuty)
+Create SLI/SLO dashboards for business-critical services
+Investigate advanced tracing scenarios with OpenTelemetry
+This monitoring foundation will serve as a critical component in your event-driven application development journey, providing the observability needed to build and maintain reliable, scalable Knative services.
