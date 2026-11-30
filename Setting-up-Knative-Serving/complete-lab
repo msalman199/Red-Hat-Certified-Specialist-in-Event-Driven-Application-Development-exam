@@ -1,0 +1,389 @@
+Lab 2: Setting up Knative Serving
+Objectives
+By the end of this lab, you will be able to:
+
+Install and configure Knative Serving on OpenShift
+Deploy serverless applications using Knative Serving
+Configure autoscaling for serverless workloads
+Implement traffic splitting between different revisions
+Monitor and manage serverless services
+Understand the core concepts of serverless computing with Knative
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with OpenShift Container Platform
+Knowledge of YAML configuration files
+Basic command-line interface experience
+Understanding of containerization concepts
+Familiarity with HTTP/REST APIs
+Lab Environment
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines with OpenShift already installed. Simply click Start Lab to access your environment - no need to build your own VM or install OpenShift from scratch.
+
+Your lab environment includes:
+
+OpenShift Container Platform 4.12+
+Command-line tools (oc, kubectl)
+Pre-configured cluster admin access
+Internet connectivity for downloading operators
+Task 1: Install and Configure Knative Serving on OpenShift
+Subtask 1.1: Verify OpenShift Cluster Status
+First, let's ensure your OpenShift cluster is running properly and you have the necessary permissions.
+
+Open a terminal in your lab environment
+
+Verify cluster connectivity:
+
+oc whoami
+oc get nodes
+Check cluster version:
+oc version
+Verify you have cluster-admin privileges:
+oc auth can-i '*' '*'
+Expected output should show yes, indicating you have full cluster permissions.
+
+Subtask 1.2: Install the OpenShift Serverless Operator
+The OpenShift Serverless Operator provides Knative Serving capabilities on OpenShift.
+
+Create the operator namespace:
+oc create namespace openshift-serverless
+Create the operator subscription file:
+cat << EOF > serverless-operator-subscription.yaml
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: serverless-operator
+  namespace: openshift-serverless
+spec:
+  channel: stable
+  name: serverless-operator
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+EOF
+Apply the subscription:
+oc apply -f serverless-operator-subscription.yaml
+Wait for the operator to be installed (this may take 2-3 minutes):
+oc get csv -n openshift-serverless
+Wait until you see the serverless-operator with Succeeded phase.
+
+Subtask 1.3: Install Knative Serving
+Now we'll install the Knative Serving component using the operator.
+
+Create the KnativeServing custom resource:
+cat << EOF > knative-serving.yaml
+apiVersion: operator.knative.dev/v1beta1
+kind: KnativeServing
+metadata:
+  name: knative-serving
+  namespace: knative-serving
+spec:
+  ingress:
+    kourier:
+      enabled: true
+  config:
+    network:
+      ingress-class: "kourier.ingress.networking.knative.dev"
+EOF
+Create the knative-serving namespace:
+oc create namespace knative-serving
+Apply the KnativeServing configuration:
+oc apply -f knative-serving.yaml
+Monitor the installation progress:
+oc get knativeserving knative-serving -n knative-serving -w
+Wait until the READY column shows True. Press Ctrl+C to stop watching.
+
+Subtask 1.4: Verify Knative Serving Installation
+Check all Knative Serving pods are running:
+oc get pods -n knative-serving
+All pods should be in Running or Completed status.
+
+Verify the Knative Serving API is available:
+oc api-resources | grep knative
+You should see various Knative resources like services.serving.knative.dev.
+
+Check the Kourier ingress gateway:
+oc get pods -n kourier-system
+Task 2: Deploy a Simple Serverless Function with Autoscaling and Traffic Splitting
+Subtask 2.1: Create a Project for Serverless Applications
+Create a new project for your serverless applications:
+oc new-project serverless-demo
+Verify the project is created and active:
+oc project
+Subtask 2.2: Deploy Your First Serverless Service
+We'll deploy a simple Hello World application that demonstrates basic serverless functionality.
+
+Create a Knative Service definition:
+cat << EOF > hello-world-service.yaml
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: hello-world
+  namespace: serverless-demo
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "10"
+        autoscaling.knative.dev/target: "10"
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        ports:
+        - containerPort: 8080
+        env:
+        - name: TARGET
+          value: "Knative Serving on OpenShift"
+EOF
+Deploy the service:
+oc apply -f hello-world-service.yaml
+Wait for the service to be ready:
+oc get ksvc hello-world -w
+Wait until the READY column shows True. Press Ctrl+C to stop watching.
+
+Subtask 2.3: Test the Serverless Service
+Get the service URL:
+oc get ksvc hello-world -o jsonpath='{.status.url}'
+Test the service using curl:
+SERVICE_URL=$(oc get ksvc hello-world -o jsonpath='{.status.url}')
+curl $SERVICE_URL
+You should see a response like: Hello Knative Serving on OpenShift!
+
+Check the pods - initially there should be none (scale-to-zero):
+oc get pods
+Make another request and quickly check pods:
+curl $SERVICE_URL && oc get pods
+You should see a pod spinning up to handle the request.
+
+Subtask 2.4: Configure Advanced Autoscaling
+Let's create a more sophisticated service with custom autoscaling parameters.
+
+Create an enhanced service with specific autoscaling configuration:
+cat << EOF > advanced-hello-service.yaml
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: advanced-hello
+  namespace: serverless-demo
+spec:
+  template:
+    metadata:
+      annotations:
+        # Minimum number of pods (0 for scale-to-zero)
+        autoscaling.knative.dev/minScale: "1"
+        # Maximum number of pods
+        autoscaling.knative.dev/maxScale: "5"
+        # Target concurrent requests per pod
+        autoscaling.knative.dev/target: "5"
+        # Scale down delay
+        autoscaling.knative.dev/scale-down-delay: "30s"
+        # Window for averaging metrics
+        autoscaling.knative.dev/window: "60s"
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        ports:
+        - containerPort: 8080
+        env:
+        - name: TARGET
+          value: "Advanced Knative Service"
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "128Mi"
+            cpu: "200m"
+EOF
+Deploy the advanced service:
+oc apply -f advanced-hello-service.yaml
+Verify the service is ready:
+oc get ksvc advanced-hello
+Subtask 2.5: Implement Traffic Splitting
+Now we'll demonstrate traffic splitting by creating multiple revisions and distributing traffic between them.
+
+First, let's create a second revision by updating our service:
+cat << EOF > hello-world-v2.yaml
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: hello-world
+  namespace: serverless-demo
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "10"
+        autoscaling.knative.dev/target: "10"
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        ports:
+        - containerPort: 8080
+        env:
+        - name: TARGET
+          value: "Version 2 - Updated Knative Service"
+EOF
+Apply the updated service:
+oc apply -f hello-world-v2.yaml
+Check the revisions created:
+oc get revisions
+You should see two revisions of the hello-world service.
+
+Now configure traffic splitting between revisions:
+# Get the revision names
+REVISION_1=$(oc get revisions -l serving.knative.dev/service=hello-world -o jsonpath='{.items[0].metadata.name}')
+REVISION_2=$(oc get revisions -l serving.knative.dev/service=hello-world -o jsonpath='{.items[1].metadata.name}')
+
+echo "Revision 1: $REVISION_1"
+echo "Revision 2: $REVISION_2"
+Create a traffic splitting configuration:
+cat << EOF > traffic-split-service.yaml
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: hello-world
+  namespace: serverless-demo
+spec:
+  traffic:
+  - revisionName: $REVISION_1
+    percent: 70
+    tag: v1
+  - revisionName: $REVISION_2
+    percent: 30
+    tag: v2
+EOF
+Apply the traffic splitting configuration:
+oc apply -f traffic-split-service.yaml
+Test the traffic splitting by making multiple requests:
+SERVICE_URL=$(oc get ksvc hello-world -o jsonpath='{.status.url}')
+
+echo "Making 10 requests to see traffic distribution:"
+for i in {1..10}; do
+  echo "Request $i:"
+  curl -s $SERVICE_URL
+  echo ""
+done
+You should see approximately 70% of requests going to the first revision and 30% to the second revision.
+
+Subtask 2.6: Access Specific Revisions
+You can also access specific revisions directly using tags.
+
+Get the tagged URLs:
+oc get ksvc hello-world -o yaml | grep -A 10 "traffic:"
+Test the specific revision URLs:
+# Get the base URL and construct tagged URLs
+BASE_URL=$(oc get ksvc hello-world -o jsonpath='{.status.url}')
+V1_URL=$(echo $BASE_URL | sed 's|://|://v1-|')
+V2_URL=$(echo $BASE_URL | sed 's|://|://v2-|')
+
+echo "Testing V1 URL: $V1_URL"
+curl $V1_URL
+
+echo "Testing V2 URL: $V2_URL"
+curl $V2_URL
+Subtask 2.7: Monitor and Scale Testing
+Let's test the autoscaling behavior under load.
+
+Install a load testing tool:
+# Create a simple load generator pod
+cat << EOF > load-generator.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: load-generator
+  namespace: serverless-demo
+spec:
+  containers:
+  - name: load-generator
+    image: busybox
+    command: ["/bin/sh"]
+    args: ["-c", "while true; do wget -q -O- $SERVICE_URL; sleep 0.1; done"]
+    env:
+    - name: SERVICE_URL
+      value: "$SERVICE_URL"
+EOF
+Start the load generator:
+oc apply -f load-generator.yaml
+Monitor the scaling behavior:
+# In one terminal, watch the pods
+watch oc get pods
+
+# In another terminal, monitor the Knative service
+watch oc get ksvc
+You should see additional pods being created as the load increases.
+
+Stop the load generator:
+oc delete pod load-generator
+Watch the pods scale down after the load stops:
+oc get pods -w
+Task 3: Advanced Configuration and Management
+Subtask 3.1: Configure Custom Domains and TLS
+Check the current domain configuration:
+oc get configmap config-domain -n knative-serving -o yaml
+View the current network configuration:
+oc get configmap config-network -n knative-serving -o yaml
+Subtask 3.2: Monitor Serverless Applications
+Check the metrics and status of your services:
+oc get ksvc -o wide
+View detailed information about a service:
+oc describe ksvc hello-world
+Check the events related to your serverless applications:
+oc get events --sort-by=.metadata.creationTimestamp
+Subtask 3.3: Cleanup Resources
+Delete the serverless services:
+oc delete ksvc hello-world advanced-hello
+Verify cleanup:
+oc get ksvc
+oc get pods
+Troubleshooting Tips
+Common Issues and Solutions
+Issue: Knative Serving installation stuck in pending state Solution: Check operator logs and ensure sufficient cluster resources
+
+oc logs -n openshift-serverless -l name=knative-openshift
+Issue: Service not accessible externally Solution: Verify Kourier ingress gateway is running
+
+oc get pods -n kourier-system
+oc get svc -n kourier-system
+Issue: Pods not scaling down to zero Solution: Check autoscaling annotations and ensure no persistent connections
+
+oc describe ksvc <service-name>
+Issue: Traffic splitting not working as expected Solution: Verify revision names and percentages add up to 100%
+
+oc get revisions
+oc describe ksvc <service-name>
+Verification Commands
+Use these commands to verify your lab completion:
+
+# Verify Knative Serving is installed
+oc get knativeserving -n knative-serving
+
+# Check deployed services
+oc get ksvc -n serverless-demo
+
+# Verify revisions
+oc get revisions -n serverless-demo
+
+# Test service accessibility
+SERVICE_URL=$(oc get ksvc hello-world -o jsonpath='{.status.url}' -n serverless-demo)
+curl $SERVICE_URL
+Conclusion
+Congratulations! You have successfully completed Lab 2: Setting up Knative Serving. In this lab, you have accomplished the following:
+
+Key Achievements:
+
+Installed Knative Serving: You successfully deployed the OpenShift Serverless Operator and configured Knative Serving on your OpenShift cluster
+Deployed Serverless Applications: You created and deployed serverless services that automatically scale based on demand
+Configured Autoscaling: You implemented both basic and advanced autoscaling configurations, including scale-to-zero capabilities
+Implemented Traffic Splitting: You learned how to distribute traffic between different revisions of your services for blue-green deployments and canary releases
+Tested Load Handling: You verified that your serverless applications can handle varying loads and scale appropriately
+Why This Matters: Knative Serving on OpenShift provides a powerful platform for building and deploying serverless applications in enterprise environments. The skills you've learned enable you to:
+
+Reduce Infrastructure Costs: Scale-to-zero functionality means you only pay for resources when your applications are actively serving requests
+Improve Deployment Flexibility: Traffic splitting allows for safe, gradual rollouts of new application versions
+Enhance Operational Efficiency: Automatic scaling reduces the need for manual capacity planning and management
+Support Modern Development Practices: Serverless architectures enable faster development cycles and better resource utilization
+Next Steps: You're now prepared to work with more complex serverless scenarios, including event-driven architectures with Knative Eventing, which builds upon the serving foundation you've established in this lab. These skills are directly applicable to the Red Hat Certified Specialist in Event-Driven Application Development exam and real-world enterprise serverless deployments.
+
+The serverless computing model you've implemented represents a significant shift toward more efficient, scalable, and cost-effective application deployment strategies that are increasingly adopted in modern cloud-native environments.

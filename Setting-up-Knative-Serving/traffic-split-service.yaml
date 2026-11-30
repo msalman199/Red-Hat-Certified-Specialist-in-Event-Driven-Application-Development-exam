@@ -1,0 +1,13 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: hello-world
+  namespace: serverless-demo
+spec:
+  traffic:
+  - revisionName: 
+    percent: 70
+    tag: v1
+  - revisionName: 
+    percent: 30
+    tag: v2
