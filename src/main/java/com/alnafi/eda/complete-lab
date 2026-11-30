@@ -1,0 +1,498 @@
+Lab 1: Introduction to Event-Driven Architecture (EDA)
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Understand the fundamental concepts of Event-Driven Architecture (EDA)
+Differentiate between event-driven and traditional request/response architectures
+Identify and explain the roles of producers, consumers, brokers, channels, and triggers
+Set up a basic event-driven system using Apache Kafka
+Implement simple producer and consumer applications
+Observe real-time event processing in action
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of distributed systems concepts
+Familiarity with Linux command line operations
+Basic knowledge of Java programming (for code examples)
+Understanding of network communication principles
+Experience with terminal/command prompt usage
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines for this lab. Simply click Start Lab to access your environment. No need to build or configure your own virtual machine.
+
+Your cloud machine includes:
+
+Ubuntu 20.04 LTS
+Java 11 OpenJDK
+Apache Kafka 2.8.0
+Maven 3.6.3
+Text editors (nano, vim)
+Task 1: Understanding Event-Driven Architecture Concepts
+Subtask 1.1: Learn EDA Fundamentals
+Event-Driven Architecture is a software design pattern where components communicate through the production and consumption of events. Let's explore the key concepts:
+
+Key EDA Components
+Producer: A component that generates and publishes events
+
+Creates events when something significant happens
+Sends events to a broker or channel
+Does not need to know who will consume the events
+Consumer: A component that subscribes to and processes events
+
+Listens for specific types of events
+Processes events when they arrive
+Can trigger additional events based on processing
+Broker: The middleware that manages event distribution
+
+Receives events from producers
+Routes events to appropriate consumers
+Provides reliability and scalability features
+Channel/Topic: Named pathways for event communication
+
+Logical groupings of related events
+Allow consumers to subscribe to specific event types
+Enable event filtering and routing
+Trigger: Conditions that cause events to be generated
+
+Business logic conditions
+Time-based triggers
+External system changes
+Subtask 1.2: Compare EDA vs Traditional Request/Response
+Create a comparison document to understand the differences:
+
+nano eda_comparison.txt
+Add the following content:
+
+EDA vs Request/Response Architecture
+
+REQUEST/RESPONSE (Traditional):
+- Synchronous communication
+- Direct coupling between components
+- Immediate response expected
+- Point-to-point communication
+- Blocking operations
+- Example: HTTP REST API calls
+
+EVENT-DRIVEN ARCHITECTURE:
+- Asynchronous communication
+- Loose coupling between components
+- No immediate response required
+- Publish/subscribe pattern
+- Non-blocking operations
+- Example: Order placed → Inventory updated, Email sent, Analytics recorded
+
+BENEFITS OF EDA:
+1. Scalability: Components can scale independently
+2. Flexibility: Easy to add new consumers without changing producers
+3. Resilience: System continues working if some components fail
+4. Real-time processing: Events processed as they occur
+5. Decoupling: Components don't need to know about each other
+Save and exit the file (Ctrl+X, then Y, then Enter).
+
+Task 2: Set Up Basic Event-Driven Scenario
+Subtask 2.1: Install and Configure Apache Kafka
+Apache Kafka is a popular open-source event streaming platform. Let's set it up:
+
+Step 1: Download and Extract Kafka
+cd /opt
+sudo wget https://downloads.apache.org/kafka/2.8.0/kafka_2.13-2.8.0.tgz
+sudo tar -xzf kafka_2.13-2.8.0.tgz
+sudo mv kafka_2.13-2.8.0 kafka
+sudo chown -R $USER:$USER /opt/kafka
+Step 2: Configure Kafka Environment
+echo 'export KAFKA_HOME=/opt/kafka' >> ~/.bashrc
+echo 'export PATH=$PATH:$KAFKA_HOME/bin' >> ~/.bashrc
+source ~/.bashrc
+Step 3: Start Zookeeper (Required for Kafka)
+Open a new terminal window and start Zookeeper:
+
+cd $KAFKA_HOME
+bin/zookeeper-server-start.sh config/zookeeper.properties
+Keep this terminal running. Zookeeper manages Kafka cluster coordination.
+
+Step 4: Start Kafka Server
+Open another terminal window and start Kafka:
+
+cd $KAFKA_HOME
+bin/kafka-server-start.sh config/server.properties
+Keep this terminal running as well. You should see logs indicating Kafka has started successfully.
+
+Subtask 2.2: Create Event Topics (Channels)
+Topics in Kafka are like channels where events are published and consumed from.
+
+Step 1: Create a Topic for Order Events
+Open a third terminal window:
+
+cd $KAFKA_HOME
+bin/kafka-topics.sh --create --topic order-events --bootstrap-server localhost:9092 --partitions 3 --replication-factor 1
+Step 2: Create a Topic for Notification Events
+bin/kafka-topics.sh --create --topic notification-events --bootstrap-server localhost:9092 --partitions 2 --replication-factor 1
+Step 3: List All Topics
+bin/kafka-topics.sh --list --bootstrap-server localhost:9092
+You should see both topics listed.
+
+Subtask 2.3: Create a Simple Producer Application
+Let's create a Java application that acts as an event producer:
+
+Step 1: Create Project Directory
+mkdir -p ~/eda-lab/src/main/java/com/alnafi/eda
+cd ~/eda-lab
+Step 2: Create Maven Configuration
+nano pom.xml
+Add the following content:
+
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 
+         http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    
+    <groupId>com.alnafi</groupId>
+    <artifactId>eda-lab</artifactId>
+    <version>1.0.0</version>
+    
+    <properties>
+        <maven.compiler.source>11</maven.compiler.source>
+        <maven.compiler.target>11</maven.compiler.target>
+        <kafka.version>2.8.0</kafka.version>
+    </properties>
+    
+    <dependencies>
+        <dependency>
+            <groupId>org.apache.kafka</groupId>
+            <artifactId>kafka-clients</artifactId>
+            <version>${kafka.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-simple</artifactId>
+            <version>1.7.30</version>
+        </dependency>
+    </dependencies>
+</project>
+Step 3: Create Order Event Producer
+nano src/main/java/com/alnafi/eda/OrderProducer.java
+Add the following code:
+
+package com.alnafi.eda;
+
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringSerializer;
+
+import java.util.Properties;
+import java.util.Scanner;
+
+public class OrderProducer {
+    private static final String TOPIC_NAME = "order-events";
+    private static final String BOOTSTRAP_SERVERS = "localhost:9092";
+    
+    public static void main(String[] args) {
+        // Configure producer properties
+        Properties props = new Properties();
+        props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, BOOTSTRAP_SERVERS);
+        props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+        
+        // Create producer instance
+        KafkaProducer<String, String> producer = new KafkaProducer<>(props);
+        
+        Scanner scanner = new Scanner(System.in);
+        System.out.println("Order Event Producer Started!");
+        System.out.println("Enter order details (format: orderId,customerId,amount) or 'quit' to exit:");
+        
+        try {
+            while (true) {
+                String input = scanner.nextLine();
+                
+                if ("quit".equalsIgnoreCase(input)) {
+                    break;
+                }
+                
+                // Create event message
+                String eventMessage = createOrderEvent(input);
+                
+                // Send event to Kafka topic
+                ProducerRecord<String, String> record = new ProducerRecord<>(TOPIC_NAME, eventMessage);
+                producer.send(record, (metadata, exception) -> {
+                    if (exception == null) {
+                        System.out.println("Event sent successfully to topic: " + metadata.topic() + 
+                                         ", partition: " + metadata.partition() + 
+                                         ", offset: " + metadata.offset());
+                    } else {
+                        System.err.println("Error sending event: " + exception.getMessage());
+                    }
+                });
+            }
+        } finally {
+            producer.close();
+            scanner.close();
+            System.out.println("Producer closed.");
+        }
+    }
+    
+    private static String createOrderEvent(String input) {
+        String[] parts = input.split(",");
+        if (parts.length == 3) {
+            return String.format("{\"eventType\":\"ORDER_PLACED\",\"orderId\":\"%s\",\"customerId\":\"%s\",\"amount\":\"%s\",\"timestamp\":%d}",
+                    parts[0].trim(), parts[1].trim(), parts[2].trim(), System.currentTimeMillis());
+        } else {
+            return String.format("{\"eventType\":\"ORDER_PLACED\",\"orderId\":\"unknown\",\"data\":\"%s\",\"timestamp\":%d}",
+                    input, System.currentTimeMillis());
+        }
+    }
+}
+Subtask 2.4: Create a Simple Consumer Application
+Step 1: Create Order Event Consumer
+nano src/main/java/com/alnafi/eda/OrderConsumer.java
+Add the following code:
+
+package com.alnafi.eda;
+
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.serialization.StringDeserializer;
+
+import java.time.Duration;
+import java.util.Collections;
+import java.util.Properties;
+
+public class OrderConsumer {
+    private static final String TOPIC_NAME = "order-events";
+    private static final String BOOTSTRAP_SERVERS = "localhost:9092";
+    private static final String GROUP_ID = "order-processing-group";
+    
+    public static void main(String[] args) {
+        // Configure consumer properties
+        Properties props = new Properties();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, BOOTSTRAP_SERVERS);
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, GROUP_ID);
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        
+        // Create consumer instance
+        KafkaConsumer<String, String> consumer = new KafkaConsumer<>(props);
+        
+        // Subscribe to topic
+        consumer.subscribe(Collections.singletonList(TOPIC_NAME));
+        
+        System.out.println("Order Event Consumer Started!");
+        System.out.println("Waiting for events... (Press Ctrl+C to stop)");
+        
+        try {
+            while (true) {
+                // Poll for new events
+                ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(1000));
+                
+                for (ConsumerRecord<String, String> record : records) {
+                    processOrderEvent(record);
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Error in consumer: " + e.getMessage());
+        } finally {
+            consumer.close();
+            System.out.println("Consumer closed.");
+        }
+    }
+    
+    private static void processOrderEvent(ConsumerRecord<String, String> record) {
+        System.out.println("=== New Order Event Received ===");
+        System.out.println("Topic: " + record.topic());
+        System.out.println("Partition: " + record.partition());
+        System.out.println("Offset: " + record.offset());
+        System.out.println("Event Data: " + record.value());
+        System.out.println("Processing order...");
+        
+        // Simulate order processing
+        try {
+            Thread.sleep(1000); // Simulate processing time
+            System.out.println("Order processed successfully!");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        
+        System.out.println("================================\n");
+    }
+}
+Subtask 2.5: Build and Test the Event-Driven System
+Step 1: Compile the Applications
+cd ~/eda-lab
+mvn clean compile
+Step 2: Test the Producer
+Open a new terminal and run the producer:
+
+cd ~/eda-lab
+mvn exec:java -Dexec.mainClass="com.alnafi.eda.OrderProducer"
+Step 3: Test the Consumer
+Open another terminal and run the consumer:
+
+cd ~/eda-lab
+mvn exec:java -Dexec.mainClass="com.alnafi.eda.OrderConsumer"
+Step 4: Generate Events
+In the producer terminal, enter some test orders:
+
+ORD001,CUST123,99.99
+ORD002,CUST456,149.50
+ORD003,CUST789,75.25
+You should see the events being processed in the consumer terminal in real-time.
+
+Subtask 2.6: Create Multiple Consumers
+Let's demonstrate the scalability of EDA by creating multiple consumers:
+
+Step 1: Create Inventory Consumer
+nano src/main/java/com/alnafi/eda/InventoryConsumer.java
+Add the following code:
+
+package com.alnafi.eda;
+
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.serialization.StringDeserializer;
+
+import java.time.Duration;
+import java.util.Collections;
+import java.util.Properties;
+
+public class InventoryConsumer {
+    private static final String TOPIC_NAME = "order-events";
+    private static final String BOOTSTRAP_SERVERS = "localhost:9092";
+    private static final String GROUP_ID = "inventory-management-group";
+    
+    public static void main(String[] args) {
+        Properties props = new Properties();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, BOOTSTRAP_SERVERS);
+        props.put(ConsumerConfig.GROUP_ID_CONFIG, GROUP_ID);
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        
+        KafkaConsumer<String, String> consumer = new KafkaConsumer<>(props);
+        consumer.subscribe(Collections.singletonList(TOPIC_NAME));
+        
+        System.out.println("Inventory Management Consumer Started!");
+        System.out.println("Monitoring inventory updates...");
+        
+        try {
+            while (true) {
+                ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(1000));
+                
+                for (ConsumerRecord<String, String> record : records) {
+                    updateInventory(record);
+                }
+            }
+        } finally {
+            consumer.close();
+        }
+    }
+    
+    private static void updateInventory(ConsumerRecord<String, String> record) {
+        System.out.println("*** INVENTORY UPDATE ***");
+        System.out.println("Event: " + record.value());
+        System.out.println("Updating inventory levels...");
+        
+        try {
+            Thread.sleep(500);
+            System.out.println("Inventory updated successfully!");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        
+        System.out.println("***********************\n");
+    }
+}
+Step 2: Run Multiple Consumers
+Compile the new consumer:
+
+mvn clean compile
+Run the inventory consumer in a new terminal:
+
+mvn exec:java -Dexec.mainClass="com.alnafi.eda.InventoryConsumer"
+Now you have multiple consumers processing the same events independently!
+
+Subtask 2.7: Monitor Event Flow
+Step 1: Use Kafka Console Tools
+Monitor topic activity:
+
+cd $KAFKA_HOME
+bin/kafka-console-consumer.sh --topic order-events --from-beginning --bootstrap-server localhost:9092
+Step 2: Check Consumer Groups
+bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list
+Step 3: View Consumer Group Details
+bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group order-processing-group --describe
+Troubleshooting Common Issues
+Issue 1: Kafka Won't Start
+Problem: Kafka fails to start with port binding errors.
+
+Solution:
+
+# Check if port 9092 is in use
+sudo netstat -tlnp | grep 9092
+
+# Kill any existing Kafka processes
+pkill -f kafka
+pkill -f zookeeper
+
+# Restart services
+cd $KAFKA_HOME
+bin/zookeeper-server-start.sh config/zookeeper.properties &
+sleep 10
+bin/kafka-server-start.sh config/server.properties &
+Issue 2: Consumer Not Receiving Messages
+Problem: Consumer starts but doesn't receive any messages.
+
+Solution:
+
+Ensure producer and consumer are using the same topic name
+Check that Kafka server is running
+Verify bootstrap server configuration matches
+Issue 3: Maven Build Failures
+Problem: Maven compilation errors.
+
+Solution:
+
+# Clean and reinstall dependencies
+mvn clean install -U
+
+# Check Java version
+java -version
+
+# Ensure JAVA_HOME is set correctly
+echo $JAVA_HOME
+Conclusion
+Congratulations! You have successfully completed Lab 1 on Event-Driven Architecture. Here's what you accomplished:
+
+Key Achievements
+Conceptual Understanding: You learned the fundamental concepts of EDA including producers, consumers, brokers, channels, and triggers.
+
+Practical Implementation: You set up a complete event-driven system using Apache Kafka, demonstrating real-world EDA patterns.
+
+Hands-On Experience: You created and ran producer and consumer applications that communicate asynchronously through events.
+
+Scalability Demonstration: You observed how multiple consumers can independently process the same events, showcasing EDA's scalability benefits.
+
+Why This Matters
+Event-Driven Architecture is crucial in modern distributed systems because it:
+
+Enables Microservices: Allows services to communicate without tight coupling
+Supports Real-Time Processing: Events are processed as they occur
+Improves System Resilience: Components can fail independently without affecting others
+Facilitates Scaling: New consumers can be added without changing producers
+Enhances Business Agility: New business processes can be added by creating new event consumers
+Next Steps
+This lab provides the foundation for more advanced EDA concepts you'll explore in future labs, including:
+
+Event sourcing patterns
+Complex event processing
+Event-driven microservices architectures
+Stream processing with Apache Kafka Streams
+Event schema evolution and compatibility
+The skills you've developed here are directly applicable to the Red Hat Certified Specialist in Event-Driven Application Development exam and real-world enterprise applications.
+
+Keep practicing with different event types and consumer patterns to deepen your understanding of event-driven systems!
