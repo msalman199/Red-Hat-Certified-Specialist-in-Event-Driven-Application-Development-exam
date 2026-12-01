@@ -1,0 +1,493 @@
+Lab Material
+Lab 7: CloudEvents Specification
+Objectives
+By the end of this lab, students will be able to:
+
+Understand the CloudEvents specification and its core required and optional attributes
+Create and validate CloudEvents in structured JSON format
+Implement a Python CloudEvents validator that checks conformance to the CloudEvents v1.0 spec
+Build a Flask HTTP server that receives, stores, and exposes CloudEvents over REST endpoints
+Test an event-driven HTTP integration using curl
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of event-driven architecture concepts
+Familiarity with JSON data format
+Basic knowledge of HTTP methods and REST APIs
+Experience with command-line interfaces
+Basic Python programming knowledge
+This lab assumes a Linux-based practice environment with Python 3.10 or later and pip available. Install the required libraries before starting:
+
+pip3 install flask cloudevents requests
+Lab Environment Setup
+Create a working directory for this lab:
+
+mkdir -p ~/cloudevents-lab
+cd ~/cloudevents-lab
+All files created in this lab should be saved in this directory.
+
+Task 1: Understanding the CloudEvents Specification
+Subtask 1.1: Explore CloudEvents Fundamentals
+CloudEvents is a CNCF specification for describing event data in a common, tool-agnostic way. It standardizes event metadata so that producers, consumers, and middleware built by different teams or vendors can interoperate.
+
+Step 1: Create a basic CloudEvents example file
+
+nano basic-cloudevent.json
+Add the following content:
+
+{
+  "specversion": "1.0",
+  "type": "com.example.sampletype1",
+  "source": "https://example.com/source",
+  "id": "A234-1234-1234",
+  "time": "2023-08-17T10:00:00Z",
+  "datacontenttype": "application/json",
+  "data": {
+    "message": "Hello CloudEvents!",
+    "timestamp": "2023-08-17T10:00:00Z"
+  }
+}
+Step 2: Document the required and optional CloudEvents attributes
+
+nano cloudevents-attributes.md
+Add the following content:
+
+# CloudEvents Required Attributes
+
+## Required Attributes:
+- **specversion**: Version of the CloudEvents specification (e.g., "1.0")
+- **type**: Event type identifier, recommended in reverse-DNS style (e.g., "com.example.sampletype1")
+- **source**: Identifies the context in which the event occurred (e.g., "https://example.com/source")
+- **id**: Unique event identifier, unique per source (e.g., "A234-1234-1234")
+
+## Optional Attributes:
+- **time**: Event timestamp in RFC3339 format
+- **datacontenttype**: Content type of the data field (e.g., "application/json")
+- **dataschema**: URI reference to a schema that describes the data
+- **subject**: Subject of the event in the context of the event producer
+- **data**: The event payload itself
+Deliverable: basic-cloudevent.json and cloudevents-attributes.md exist in ~/cloudevents-lab. Verify with:
+
+cat basic-cloudevent.json
+Expected result: the terminal prints the JSON object exactly as written, confirming valid JSON syntax (no parse errors if you optionally pipe it through python3 -m json.tool basic-cloudevent.json).
+
+Subtask 1.2: Explore Structured vs. Binary CloudEvents Formats
+CloudEvents supports two content modes over transports like HTTP:
+
+Structured mode: the entire CloudEvent (metadata and data) is encoded in a single JSON body.
+Binary mode: CloudEvent attributes are mapped to transport-level headers (prefixed with ce- for HTTP), and the data payload is the raw HTTP body.
+Step 1: Create a structured-mode CloudEvent example
+
+nano structured-cloudevent.json
+Add the following content:
+
+{
+  "specversion": "1.0",
+  "type": "com.example.user.created",
+  "source": "user-service",
+  "id": "user-123-created",
+  "time": "2023-08-17T10:30:00Z",
+  "datacontenttype": "application/json",
+  "subject": "user/123",
+  "data": {
+    "userId": "123",
+    "username": "johndoe",
+    "email": "john@example.com",
+    "createdAt": "2023-08-17T10:30:00Z"
+  }
+}
+Step 2: Create a binary-mode CloudEvent example, showing the HTTP headers and body separately
+
+nano binary-cloudevent-headers.txt
+Add the following content:
+
+POST /webhook/cloudevents HTTP/1.1
+ce-specversion: 1.0
+ce-type: com.example.user.updated
+ce-source: user-service
+ce-id: user-456-updated
+ce-time: 2023-08-17T11:00:00Z
+Content-Type: application/json
+
+{"userId": "456", "username": "janedoe", "email": "jane@example.com"}
+Deliverable: Both files exist and a student can explain, in one sentence per file, which content mode each represents. Expected result: structured-cloudevent.json contains the full event as one JSON body; binary-cloudevent-headers.txt shows event metadata as ce-* headers with only the domain payload in the HTTP body.
+
+Task 2: Validate CloudEvents Against the Specification
+Subtask 2.1: Implement a CloudEvents Validator
+Step 1: Create the validator script
+
+nano cloudevents_validator.py
+Add the following complete code:
+
+#!/usr/bin/env python3
+
+import json
+import re
+from typing import Dict, Optional, Any
+
+class CloudEventValidator:
+    """Validator for CloudEvents specification v1.0"""
+
+    REQUIRED_ATTRIBUTES = ['specversion', 'type', 'source', 'id']
+    OPTIONAL_ATTRIBUTES = ['time', 'datacontenttype', 'dataschema', 'subject', 'data']
+
+    def __init__(self):
+        self.errors = []
+        self.warnings = []
+
+    def validate(self, event: Dict[str, Any]) -> bool:
+        """Validate a CloudEvent dict against the specification"""
+        self.errors = []
+        self.warnings = []
+
+        self._validate_required_attributes(event)
+        self._validate_specversion(event.get('specversion'))
+        self._validate_type(event.get('type'))
+        self._validate_source(event.get('source'))
+        self._validate_id(event.get('id'))
+        self._validate_time(event.get('time'))
+        self._validate_datacontenttype(event.get('datacontenttype'))
+        self._validate_subject(event.get('subject'))
+        self._check_unknown_attributes(event)
+
+        return len(self.errors) == 0
+
+    def _validate_required_attributes(self, event: Dict[str, Any]):
+        for attr in self.REQUIRED_ATTRIBUTES:
+            if attr not in event:
+                self.errors.append(f"Missing required attribute: {attr}")
+            elif event[attr] is None or event[attr] == "":
+                self.errors.append(f"Required attribute '{attr}' cannot be empty")
+
+    def _validate_specversion(self, specversion: Optional[str]):
+        if specversion is None:
+            return
+        if not isinstance(specversion, str):
+            self.errors.append("specversion must be a string")
+            return
+        if specversion != "1.0":
+            self.warnings.append(f"Unsupported specversion: {specversion}. Expected: 1.0")
+
+    def _validate_type(self, event_type: Optional[str]):
+        if event_type is None:
+            return
+        if not isinstance(event_type, str):
+            self.errors.append("type must be a string")
+            return
+        if len(event_type) == 0:
+            self.errors.append("type cannot be empty")
+        if not re.match(r'^[a-zA-Z0-9\-\.]+$', event_type):
+            self.warnings.append("type should follow reverse-DNS notation")
+
+    def _validate_source(self, source: Optional[str]):
+        if source is None:
+            return
+        if not isinstance(source, str):
+            self.errors.append("source must be a string")
+            return
+        if len(source) == 0:
+            self.errors.append("source cannot be empty")
+
+    def _validate_id(self, event_id: Optional[str]):
+        if event_id is None:
+            return
+        if not isinstance(event_id, str):
+            self.errors.append("id must be a string")
+            return
+        if len(event_id) == 0:
+            self.errors.append("id cannot be empty")
+
+    def _validate_time(self, time: Optional[str]):
+        if time is None:
+            return
+        if not isinstance(time, str):
+            self.errors.append("time must be a string")
+            return
+        if not re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$', time):
+            self.errors.append("time must be in RFC3339 format")
+
+    def _validate_datacontenttype(self, datacontenttype: Optional[str]):
+        if datacontenttype is None:
+            return
+        if not isinstance(datacontenttype, str):
+            self.errors.append("datacontenttype must be a string")
+            return
+        if not re.match(r'^[a-zA-Z0-9][a-zA-Z0-9!#$&\-\^_]*\/[a-zA-Z0-9][a-zA-Z0-9!#$&\-\^_]*$', datacontenttype):
+            self.warnings.append("datacontenttype should be a valid MIME type")
+
+    def _validate_subject(self, subject: Optional[str]):
+        if subject is None:
+            return
+        if not isinstance(subject, str):
+            self.errors.append("subject must be a string")
+
+    def _check_unknown_attributes(self, event: Dict[str, Any]):
+        known_attributes = self.REQUIRED_ATTRIBUTES + self.OPTIONAL_ATTRIBUTES
+        for attr in event.keys():
+            if attr not in known_attributes and not attr.startswith('x-'):
+                self.warnings.append(f"Unknown attribute: {attr}")
+
+    def get_validation_report(self) -> str:
+        report = []
+        if self.errors:
+            report.append("ERRORS:")
+            for error in self.errors:
+                report.append(f"  - {error}")
+        if self.warnings:
+            report.append("WARNINGS:")
+            for warning in self.warnings:
+                report.append(f"  - {warning}")
+        if not self.errors and not self.warnings:
+            report.append("CloudEvent is valid!")
+        return "\n".join(report)
+
+
+def main():
+    validator = CloudEventValidator()
+
+    test_cases = [
+        {
+            "name": "Valid CloudEvent",
+            "event": {
+                "specversion": "1.0",
+                "type": "com.example.user.created",
+                "source": "user-service",
+                "id": "123e4567-e89b-12d3-a456-426614174000",
+                "time": "2023-08-17T10:00:00Z",
+                "datacontenttype": "application/json",
+                "subject": "user/123",
+                "data": {"userId": "123", "username": "johndoe"}
+            }
+        },
+        {
+            "name": "Missing required attributes",
+            "event": {
+                "specversion": "1.0",
+                "type": "com.example.user.created"
+            }
+        },
+        {
+            "name": "Invalid time format",
+            "event": {
+                "specversion": "1.0",
+                "type": "com.example.user.created",
+                "source": "user-service",
+                "id": "123",
+                "time": "invalid-time-format"
+            }
+        },
+        {
+            "name": "Unknown and extension attributes",
+            "event": {
+                "specversion": "1.0",
+                "type": "com.example.user.created",
+                "source": "user-service",
+                "id": "123",
+                "customAttribute": "value",
+                "x-custom": "extension"
+            }
+        }
+    ]
+
+    print("=== CloudEvents Validation Tests ===\n")
+
+    for i, test_case in enumerate(test_cases, 1):
+        print(f"Test {i}: {test_case['name']}")
+        print("-" * 40)
+
+        is_valid = validator.validate(test_case['event'])
+
+        print(f"Event: {json.dumps(test_case['event'], indent=2)}")
+        print(f"\nValidation Result: {'VALID' if is_valid else 'INVALID'}")
+        print(validator.get_validation_report())
+        print("\n" + "=" * 50 + "\n")
+
+
+if __name__ == "__main__":
+    main()
+Step 2: Run the validator
+
+python3 cloudevents_validator.py
+Deliverable: The script runs to completion and prints four test results. Expected result: Test 1 prints Validation Result: VALID with CloudEvent is valid!; Test 2 prints Validation Result: INVALID with errors for missing source and id; Test 3 prints Validation Result: INVALID with an error about RFC3339 time format; Test 4 prints Validation Result: VALID (no errors) but a warning Unknown attribute: customAttribute (note x-custom is accepted as a valid extension attribute and produces no warning).
+
+Task 3: Implement CloudEvents over HTTP
+Subtask 3.1: Build the CloudEvents HTTP Server
+This task builds a Flask application that accepts CloudEvents in structured JSON mode, validates them using the same rules from Task 2, stores them in memory, and exposes endpoints to list and retrieve events.
+
+Step 1: Create the complete server file
+
+nano cloudevents_http_server.py
+Add the following complete code:
+
+#!/usr/bin/env python3
+
+from flask import Flask, request, jsonify
+from datetime import datetime, timezone
+import re
+
+app = Flask(__name__)
+
+# In-memory store for received events (use a database in production)
+received_events = []
+
+REQUIRED_ATTRIBUTES = ['specversion', 'type', 'source', 'id']
+
+
+def validate_event(event_dict):
+    """Validate that a CloudEvent contains the required attributes."""
+    errors = []
+    for attr in REQUIRED_ATTRIBUTES:
+        if attr not in event_dict or event_dict[attr] in (None, ""):
+            errors.append(f"Missing or empty required attribute: {attr}")
+
+    if event_dict.get('specversion') is not None and event_dict.get('specversion') != "1.0":
+        errors.append(f"Unsupported specversion: {event_dict.get('specversion')}")
+
+    time_value = event_dict.get('time')
+    if time_value is not None:
+        pattern = r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$'
+        if not re.match(pattern, time_value):
+            errors.append("time must be in RFC3339 format")
+
+    return errors
+
+
+@app.route('/webhook/cloudevents', methods=['POST'])
+def receive_cloudevent():
+    """Receive a CloudEvent in structured JSON mode via HTTP POST."""
+    if not request.is_json:
+        return jsonify({"error": "Content-Type must be application/json"}), 415
+
+    event_dict = request.get_json(silent=True)
+    if event_dict is None:
+        return jsonify({"error": "Request body must be valid JSON"}), 400
+
+    errors = validate_event(event_dict)
+    if errors:
+        return jsonify({"status": "rejected", "errors": errors}), 400
+
+    stored_event = {
+        "specversion": event_dict.get("specversion"),
+        "id": event_dict.get("id"),
+        "type": event_dict.get("type"),
+        "source": event_dict.get("source"),
+        "time": event_dict.get("time"),
+        "datacontenttype": event_dict.get("datacontenttype"),
+        "subject": event_dict.get("subject"),
+        "data": event_dict.get("data"),
+        "received_at": datetime.now(timezone.utc).isoformat()
+    }
+
+    received_events.append(stored_event)
+
+    return jsonify({"status": "accepted", "id": stored_event["id"]}), 201
+
+
+@app.route('/events', methods=['GET'])
+def list_events():
+    """Return all received CloudEvents, optionally filtered by type."""
+    type_filter = request.args.get('type')
+
+    if type_filter:
+        filtered = [e for e in received_events if e.get('type') == type_filter]
+        return jsonify({"count": len(filtered), "events": filtered}), 200
+
+    return jsonify({"count": len(received_events), "events": received_events}), 200
+
+
+@app.route('/events/<event_id>', methods=['GET'])
+def get_event(event_id):
+    """Return a single stored CloudEvent by its id."""
+    for event in received_events:
+        if event.get('id') == event_id:
+            return jsonify(event), 200
+
+    return jsonify({"error": f"Event with id '{event_id}' not found"}), 404
+
+
+@app.route('/health', methods=['GET'])
+def health():
+    """Basic health check endpoint."""
+    return jsonify({"status": "ok", "stored_events": len(received_events)}), 200
+
+
+def main():
+    app.run(host='0.0.0.0', port=5000, debug=True)
+
+
+if __name__ == "__main__":
+    main()
+Step 2: Start the server
+
+python3 cloudevents_http_server.py
+Leave this terminal running. The server listens on port 5000 and logs each incoming request to the console.
+
+Deliverable: The server starts without errors and prints Flask's startup banner, including a line similar to Running on http://0.0.0.0:5000.
+
+Subtask 3.2: Test the HTTP Server with curl
+Open a second terminal (keep the server running in the first one).
+
+Step 1: Check the health endpoint
+
+curl -s http://localhost:5000/health
+Expected result:
+
+{"status": "ok", "stored_events": 0}
+Step 2: Send a valid structured CloudEvent
+
+curl -s -X POST http://localhost:5000/webhook/cloudevents \
+  -H "Content-Type: application/json" \
+  -d '{
+    "specversion": "1.0",
+    "type": "com.example.user.created",
+    "source": "user-service",
+    "id": "user-123-created",
+    "time": "2023-08-17T10:30:00Z",
+    "datacontenttype": "application/json",
+    "subject": "user/123",
+    "data": {
+      "userId": "123",
+      "username": "johndoe",
+      "email": "john@example.com"
+    }
+  }'
+Expected result:
+
+{"id": "user-123-created", "status": "accepted"}
+with an HTTP 201 status code.
+
+Step 3: Send an invalid CloudEvent missing required attributes
+
+curl -s -X POST http://localhost:5000/webhook/cloudevents \
+  -H "Content-Type: application/json" \
+  -d '{
+    "specversion": "1.0",
+    "type": "com.example.user.created"
+  }'
+Expected result: HTTP 400 with a JSON body listing errors, similar to:
+
+{
+  "status": "rejected",
+  "errors": [
+    "Missing or empty required attribute: source",
+    "Missing or empty required attribute: id"
+  ]
+}
+Step 4: List all stored events and retrieve one by id
+
+curl -s http://localhost:5000/events
+curl -s http://localhost:5000/events/user-123-created
+curl -s "http://localhost:5000/events?type=com.example.user.created"
+Expected result: the first command returns a JSON object with count and an events array containing the accepted event; the second returns the single stored event object with a received_at timestamp; the third returns the same event because it matches the type query filter.
+
+Deliverable: A student can demonstrate, using the four curl commands above, that the server correctly accepts valid CloudEvents, rejects invalid ones with descriptive errors, and exposes stored events through GET /events and GET /events/<id>.
+
+Expected Outcomes
+A working understanding of the CloudEvents v1.0 required and optional attributes, and the difference between structured and binary content modes
+A functioning Python validator that catches missing attributes, malformed timestamps, and unsupported spec versions
+A running Flask HTTP server that accepts CloudEvents, validates them, stores them in memory, and exposes them through REST endpoints, verified end to end with curl
+Troubleshooting
+Symptom: curl returns Connection refused on port 5000. Diagnostic hint: Confirm cloudevents_http_server.py is still running in its terminal and that no other process is already bound to port 5000 (check with lsof -i :5000 or use a different port in app.run).
+Symptom: The server responds with HTTP 400 "Request body must be valid JSON" even though you sent JSON. Diagnostic hint: Check that the curl command includes -H "Content-Type: application/json" and that the JSON in -d is properly quoted and escaped for your shell.
+Conclusion
+In this lab, you explored the CloudEvents specification by building three connected pieces: a set of annotated example events covering both structured and binary content modes, a standalone Python validator that enforces the required attributes and format rules of CloudEvents v1.0, and a Flask-based HTTP server that accepts, validates, stores, and exposes CloudEvents through REST endpoints. Along the way you practiced distinguishing required attributes (specversion, type, source, id) from optional ones (time, datacontenttype, subject, data), and you saw firsthand how content mode affects whether event metadata travels in the JSON body or in transport headers. The validation logic and HTTP server you built mirror patterns used in real event-driven systems, where producers and consumers rely on strict schema conformance to interoperate safely across services and vendors. As a next step, consider extending the server to support binary-mode CloudEvents using ce-* HTTP headers, or wiring it up to a message broker such as Kafka or RabbitMQ so that validated events are published downstream instead of only stored in memory.

@@ -1,0 +1,9 @@
+POST /webhook/cloudevents HTTP/1.1
+ce-specversion: 1.0
+ce-type: com.example.user.updated
+ce-source: user-service
+ce-id: user-456-updated
+ce-time: 2023-08-17T11:00:00Z
+Content-Type: application/json
+
+{"userId": "456", "username": "janedoe", "email": "jane@example.com"}

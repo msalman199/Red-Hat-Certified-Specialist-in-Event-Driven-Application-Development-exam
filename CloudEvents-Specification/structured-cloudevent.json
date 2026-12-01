@@ -1,0 +1,15 @@
+{
+  "specversion": "1.0",
+  "type": "com.example.user.created",
+  "source": "user-service",
+  "id": "user-123-created",
+  "time": "2023-08-17T10:30:00Z",
+  "datacontenttype": "application/json",
+  "subject": "user/123",
+  "data": {
+    "userId": "123",
+    "username": "johndoe",
+    "email": "john@example.com",
+    "createdAt": "2023-08-17T10:30:00Z"
+  }
+}
