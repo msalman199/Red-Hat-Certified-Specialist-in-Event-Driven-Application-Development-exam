@@ -1,0 +1,1 @@
+2026-12-01 04:06:45,562 - event-sink-system - INFO - {"timestamp": "2026-12-01T04:06:45.562351", "event_type": "system", "data": {"level": "ERROR", "message": "Database connection failed", "component": "auth-service"}}

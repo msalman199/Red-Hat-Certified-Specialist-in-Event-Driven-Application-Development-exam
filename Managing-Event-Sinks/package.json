@@ -1,0 +1,12 @@
+{
+  "name": "event-sink-service",
+  "version": "1.0.0",
+  "description": "HTTP Event Sink Service",
+  "main": "event-service.js",
+  "scripts": {
+    "start": "node event-service.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  }
+}

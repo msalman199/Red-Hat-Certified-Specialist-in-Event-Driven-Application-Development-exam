@@ -1,0 +1,2 @@
+2026-12-01 04:06:45,561 - event-sink-order - INFO - {"timestamp": "2026-12-01T04:06:45.561790", "event_type": "order", "data": {"order_id": "ORD-123", "customer_id": 2001, "amount": 99.99}}
+2026-12-01 04:06:45,561 - event-sink-order - INFO - {"timestamp": "2026-12-01T04:06:45.561964", "event_type": "order", "data": {"order_id": "ORD-124", "customer_id": 2002, "amount": 149.5}}
