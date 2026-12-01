@@ -1,0 +1,958 @@
+Lab 10: Developing Event-Driven Microservices with Node.js
+Objectives
+By the end of this lab, students will be able to:
+
+Understand the fundamentals of event-driven architecture and microservices
+Develop Node.js services that produce and consume CloudEvents-style events over HTTP
+Configure Knative Eventing Brokers and Triggers to route events between services on OpenShift
+Build container images and deploy event-driven microservices to OpenShift
+Verify and troubleshoot an end-to-end event flow across multiple services
+Prerequisites
+Before starting this lab, students should have:
+
+Basic knowledge of Node.js and JavaScript programming
+Understanding of containerization concepts (Docker)
+Familiarity with Kubernetes fundamentals
+Basic understanding of microservices architecture
+Knowledge of REST APIs and HTTP protocols
+Access to an OpenShift cluster with Knative Eventing installed, and the oc and kn CLIs configured against that cluster
+This lab assumes a Linux-based practice environment with the following available. If any are missing, install them as shown:
+
+# Verify tools are present
+node --version
+npm --version
+docker --version
+oc version --client
+kn version
+
+# If Node.js 18.x is not installed, install it via nvm (version-agnostic)
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+nvm install 18
+nvm use 18
+All work in this lab happens inside your own isolated practice namespace/project on OpenShift. No production systems or shared resources are touched.
+
+Task 1: Build the Node.js Event Producer and Consumer Services
+Subtask 1.1: Create the Project Structure
+mkdir event-driven-microservices
+cd event-driven-microservices
+
+mkdir -p services/order-service
+mkdir -p services/inventory-service
+mkdir -p services/notification-service
+mkdir -p shared/events
+mkdir -p deployment
+
+npm init -y
+Deliverable: a directory tree containing services/order-service, services/inventory-service, services/notification-service, shared/events, and deployment. Running find . -maxdepth 2 -type d should list all five directories.
+
+Subtask 1.2: Create Shared Event Definitions
+mkdir -p shared/events
+cd shared/events
+Create event-types.js:
+
+// shared/events/event-types.js
+const EventTypes = {
+  ORDER_CREATED: 'com.example.order.created',
+  ORDER_UPDATED: 'com.example.order.updated',
+  INVENTORY_CHECKED: 'com.example.inventory.checked',
+  INVENTORY_RESERVED: 'com.example.inventory.reserved',
+  NOTIFICATION_SENT: 'com.example.notification.sent'
+};
+
+const EventSources = {
+  ORDER_SERVICE: 'order-service',
+  INVENTORY_SERVICE: 'inventory-service',
+  NOTIFICATION_SERVICE: 'notification-service'
+};
+
+module.exports = {
+  EventTypes,
+  EventSources
+};
+Create event-utils.js. This uses a minimal, dependency-free CloudEvents-shaped object rather than an external library, since the exact fields required by the Knative broker (id, type, source, specversion, data) are fixed by the CloudEvents spec:
+
+// shared/events/event-utils.js
+const { v4: uuidv4 } = require('uuid');
+
+class EventUtils {
+  static createCloudEvent(type, source, data, subject = null) {
+    const event = {
+      specversion: '1.0',
+      id: uuidv4(),
+      type: type,
+      source: source,
+      datacontenttype: 'application/json',
+      time: new Date().toISOString(),
+      data: data
+    };
+
+    if (subject) {
+      event.subject = subject;
+    }
+
+    return event;
+  }
+
+  static validateEvent(event) {
+    const requiredFields = ['id', 'type', 'source', 'specversion'];
+    return requiredFields.every(field => event[field] !== undefined);
+  }
+
+  static extractEventData(event) {
+    return event.data || {};
+  }
+}
+
+module.exports = EventUtils;
+Deliverable: shared/events/event-types.js and shared/events/event-utils.js exist. Running node -e "console.log(require('./event-types').EventTypes.ORDER_CREATED)" from inside shared/events prints com.example.order.created.
+
+Subtask 1.3: Develop the Order Service
+cd ../../services/order-service
+npm init -y
+npm install express axios uuid
+Create server.js:
+
+// services/order-service/server.js
+const express = require('express');
+const axios = require('axios');
+const { v4: uuidv4 } = require('uuid');
+const { EventTypes, EventSources } = require('../../shared/events/event-types');
+const EventUtils = require('../../shared/events/event-utils');
+
+const app = express();
+const PORT = process.env.PORT || 3001;
+
+app.use(express.json());
+
+let orders = [];
+
+app.get('/health', (req, res) => {
+  res.status(200).json({ status: 'healthy', service: 'order-service' });
+});
+
+app.post('/orders', async (req, res) => {
+  try {
+    const { customerId, items, totalAmount } = req.body;
+
+    if (!customerId || !items || !totalAmount) {
+      return res.status(400).json({ error: 'Missing required fields' });
+    }
+
+    const order = {
+      id: uuidv4(),
+      customerId,
+      items,
+      totalAmount,
+      status: 'created',
+      createdAt: new Date().toISOString()
+    };
+
+    orders.push(order);
+
+    const event = EventUtils.createCloudEvent(
+      EventTypes.ORDER_CREATED,
+      EventSources.ORDER_SERVICE,
+      order,
+      `order-${order.id}`
+    );
+
+    await publishEvent(event);
+
+    res.status(201).json(order);
+  } catch (error) {
+    console.error('Error creating order:', error);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+app.get('/orders', (req, res) => {
+  res.json(orders);
+});
+
+app.get('/orders/:id', (req, res) => {
+  const order = orders.find(o => o.id === req.params.id);
+  if (!order) {
+    return res.status(404).json({ error: 'Order not found' });
+  }
+  res.json(order);
+});
+
+app.post('/events', async (req, res) => {
+  try {
+    const event = req.body;
+
+    if (!EventUtils.validateEvent(event)) {
+      return res.status(400).json({ error: 'Invalid event format' });
+    }
+
+    console.log('Received event:', event.type);
+
+    switch (event.type) {
+      case EventTypes.INVENTORY_RESERVED:
+        await handleInventoryReserved(event);
+        break;
+      default:
+        console.log('Unhandled event type:', event.type);
+    }
+
+    res.status(200).json({ message: 'Event processed successfully' });
+  } catch (error) {
+    console.error('Error processing event:', error);
+    res.status(500).json({ error: 'Event processing failed' });
+  }
+});
+
+async function handleInventoryReserved(event) {
+  const data = EventUtils.extractEventData(event);
+  const orderId = data.orderId;
+
+  const order = orders.find(o => o.id === orderId);
+  if (order) {
+    order.status = 'confirmed';
+    order.updatedAt = new Date().toISOString();
+
+    const updateEvent = EventUtils.createCloudEvent(
+      EventTypes.ORDER_UPDATED,
+      EventSources.ORDER_SERVICE,
+      order,
+      `order-${order.id}`
+    );
+
+    await publishEvent(updateEvent);
+  }
+}
+
+async function publishEvent(event) {
+  try {
+    const brokerUrl = process.env.BROKER_URL || 'http://localhost:8080';
+
+    await axios.post(brokerUrl, event, {
+      headers: {
+        'Content-Type': 'application/json'
+      }
+    });
+
+    console.log('Event published successfully:', event.type);
+  } catch (error) {
+    console.error('Failed to publish event:', error.message);
+  }
+}
+
+app.listen(PORT, () => {
+  console.log(`Order service running on port ${PORT}`);
+});
+
+module.exports = app;
+Subtask 1.4: Develop the Inventory and Notification Services
+cd ../inventory-service
+npm init -y
+npm install express axios uuid
+Create server.js:
+
+// services/inventory-service/server.js
+const express = require('express');
+const axios = require('axios');
+const { EventTypes, EventSources } = require('../../shared/events/event-types');
+const EventUtils = require('../../shared/events/event-utils');
+
+const app = express();
+const PORT = process.env.PORT || 3002;
+
+app.use(express.json());
+
+let inventory = [
+  { id: 'item-1', name: 'Laptop', quantity: 10, reserved: 0 },
+  { id: 'item-2', name: 'Mouse', quantity: 50, reserved: 0 },
+  { id: 'item-3', name: 'Keyboard', quantity: 25, reserved: 0 }
+];
+
+app.get('/health', (req, res) => {
+  res.status(200).json({ status: 'healthy', service: 'inventory-service' });
+});
+
+app.get('/inventory', (req, res) => {
+  res.json(inventory);
+});
+
+app.post('/events', async (req, res) => {
+  try {
+    const event = req.body;
+
+    if (!EventUtils.validateEvent(event)) {
+      return res.status(400).json({ error: 'Invalid event format' });
+    }
+
+    console.log('Received event:', event.type);
+
+    switch (event.type) {
+      case EventTypes.ORDER_CREATED:
+        await handleOrderCreated(event);
+        break;
+      default:
+        console.log('Unhandled event type:', event.type);
+    }
+
+    res.status(200).json({ message: 'Event processed successfully' });
+  } catch (error) {
+    console.error('Error processing event:', error);
+    res.status(500).json({ error: 'Event processing failed' });
+  }
+});
+
+async function handleOrderCreated(event) {
+  const orderData = EventUtils.extractEventData(event);
+  const { id: orderId, items } = orderData;
+
+  console.log('Processing inventory check for order:', orderId);
+
+  const inventoryCheck = {
+    orderId,
+    available: true,
+    checkedItems: []
+  };
+
+  for (const item of items) {
+    const inventoryItem = inventory.find(inv => inv.id === item.id);
+
+    if (!inventoryItem || inventoryItem.quantity < item.quantity) {
+      inventoryCheck.available = false;
+      inventoryCheck.checkedItems.push({
+        ...item,
+        available: false,
+        availableQuantity: inventoryItem ? inventoryItem.quantity : 0
+      });
+    } else {
+      inventoryCheck.checkedItems.push({
+        ...item,
+        available: true,
+        availableQuantity: inventoryItem.quantity
+      });
+    }
+  }
+
+  const checkEvent = EventUtils.createCloudEvent(
+    EventTypes.INVENTORY_CHECKED,
+    EventSources.INVENTORY_SERVICE,
+    inventoryCheck,
+    `order-${orderId}`
+  );
+
+  await publishEvent(checkEvent);
+
+  if (inventoryCheck.available) {
+    await reserveInventory(orderId, items);
+  }
+}
+
+async function reserveInventory(orderId, items) {
+  for (const item of items) {
+    const inventoryItem = inventory.find(inv => inv.id === item.id);
+    if (inventoryItem) {
+      inventoryItem.reserved += item.quantity;
+      inventoryItem.quantity -= item.quantity;
+    }
+  }
+
+  const reserveEvent = EventUtils.createCloudEvent(
+    EventTypes.INVENTORY_RESERVED,
+    EventSources.INVENTORY_SERVICE,
+    { orderId, items },
+    `order-${orderId}`
+  );
+
+  await publishEvent(reserveEvent);
+}
+
+async function publishEvent(event) {
+  try {
+    const brokerUrl = process.env.BROKER_URL || 'http://localhost:8080';
+
+    await axios.post(brokerUrl, event, {
+      headers: {
+        'Content-Type': 'application/json'
+      }
+    });
+
+    console.log('Event published successfully:', event.type);
+  } catch (error) {
+    console.error('Failed to publish event:', error.message);
+  }
+}
+
+app.listen(PORT, () => {
+  console.log(`Inventory service running on port ${PORT}`);
+});
+
+module.exports = app;
+cd ../notification-service
+npm init -y
+npm install express axios uuid
+Create server.js:
+
+// services/notification-service/server.js
+const express = require('express');
+const axios = require('axios');
+const { v4: uuidv4 } = require('uuid');
+const { EventTypes, EventSources } = require('../../shared/events/event-types');
+const EventUtils = require('../../shared/events/event-utils');
+
+const app = express();
+const PORT = process.env.PORT || 3003;
+
+app.use(express.json());
+
+let notifications = [];
+
+app.get('/health', (req, res) => {
+  res.status(200).json({ status: 'healthy', service: 'notification-service' });
+});
+
+app.get('/notifications', (req, res) => {
+  res.json(notifications);
+});
+
+app.post('/events', async (req, res) => {
+  try {
+    const event = req.body;
+
+    if (!EventUtils.validateEvent(event)) {
+      return res.status(400).json({ error: 'Invalid event format' });
+    }
+
+    console.log('Received event:', event.type);
+
+    switch (event.type) {
+      case EventTypes.ORDER_CREATED:
+        await handleOrderCreated(event);
+        break;
+      case EventTypes.ORDER_UPDATED:
+        await handleOrderUpdated(event);
+        break;
+      case EventTypes.INVENTORY_CHECKED:
+        await handleInventoryChecked(event);
+        break;
+      default:
+        console.log('Unhandled event type:', event.type);
+    }
+
+    res.status(200).json({ message: 'Event processed successfully' });
+  } catch (error) {
+    console.error('Error processing event:', error);
+    res.status(500).json({ error: 'Event processing failed' });
+  }
+});
+
+async function handleOrderCreated(event) {
+  const orderData = EventUtils.extractEventData(event);
+
+  const notification = {
+    id: uuidv4(),
+    type: 'ORDER_CREATED',
+    message: `Order ${orderData.id} has been created for customer ${orderData.customerId}`,
+    orderId: orderData.id,
+    customerId: orderData.customerId,
+    timestamp: new Date().toISOString()
+  };
+
+  notifications.push(notification);
+  console.log('Notification created:', notification.message);
+}
+
+async function handleOrderUpdated(event) {
+  const orderData = EventUtils.extractEventData(event);
+
+  const notification = {
+    id: uuidv4(),
+    type: 'ORDER_UPDATED',
+    message: `Order ${orderData.id} status updated to: ${orderData.status}`,
+    orderId: orderData.id,
+    customerId: orderData.customerId,
+    timestamp: new Date().toISOString()
+  };
+
+  notifications.push(notification);
+  console.log('Notification created:', notification.message);
+}
+
+async function handleInventoryChecked(event) {
+  const inventoryData = EventUtils.extractEventData(event);
+
+  const status = inventoryData.available ? 'available' : 'unavailable';
+  const notification = {
+    id: uuidv4(),
+    type: 'INVENTORY_CHECKED',
+    message: `Inventory check completed for order ${inventoryData.orderId}: ${status}`,
+    orderId: inventoryData.orderId,
+    timestamp: new Date().toISOString()
+  };
+
+  notifications.push(notification);
+  console.log('Notification created:', notification.message);
+}
+
+app.listen(PORT, () => {
+  console.log(`Notification service running on port ${PORT}`);
+});
+
+module.exports = app;
+Deliverable: all three services start locally without error. From each service directory run node server.js and confirm the console prints <service> running on port <port>, then curl http://localhost:<port>/health returns {"status":"healthy","service":"<service-name>"}. Stop each with Ctrl+C before moving on.
+
+Task 2: Deploy the Services to OpenShift with Knative Eventing
+Subtask 2.1: Create Dockerfiles
+For each service, create a Dockerfile. Because the services require the sibling shared/ directory, the build context must be the project root, not the service folder.
+
+cd ~/event-driven-microservices
+Create services/order-service/Dockerfile:
+
+FROM node:18-alpine
+
+WORKDIR /app
+
+COPY services/order-service/package*.json ./
+RUN npm install --omit=dev
+
+COPY services/order-service/server.js ./server.js
+COPY shared ./shared
+
+EXPOSE 3001
+
+CMD ["node", "server.js"]
+Create services/inventory-service/Dockerfile:
+
+FROM node:18-alpine
+
+WORKDIR /app
+
+COPY services/inventory-service/package*.json ./
+RUN npm install --omit=dev
+
+COPY services/inventory-service/server.js ./server.js
+COPY shared ./shared
+
+EXPOSE 3002
+
+CMD ["node", "server.js"]
+Create services/notification-service/Dockerfile:
+
+FROM node:18-alpine
+
+WORKDIR /app
+
+COPY services/notification-service/package*.json ./
+RUN npm install --omit=dev
+
+COPY services/notification-service/server.js ./server.js
+COPY shared ./shared
+
+EXPOSE 3003
+
+CMD ["node", "server.js"]
+Deliverable: three Dockerfile files exist, one per service directory.
+
+Subtask 2.2: Create OpenShift Deployment Manifests
+mkdir -p deployment
+cd deployment
+Create namespace.yaml:
+
+# deployment/namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: event-driven-microservices
+  labels:
+    name: event-driven-microservices
+Create services-deployment.yaml, containing all three Deployments and Services in one file for simplicity:
+
+# deployment/services-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  namespace: event-driven-microservices
+  labels:
+    app: order-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: order-service
+  template:
+    metadata:
+      labels:
+        app: order-service
+    spec:
+      containers:
+      - name: order-service
+        image: image-registry.openshift-image-registry.svc:5000/event-driven-microservices/order-service:latest
+        ports:
+        - containerPort: 3001
+        env:
+        - name: PORT
+          value: "3001"
+        - name: BROKER_URL
+          value: "http://broker-ingress.knative-eventing.svc.cluster.local/event-driven-microservices/default"
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3001
+          initialDelaySeconds: 15
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 3001
+          initialDelaySeconds: 5
+          periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-service
+  namespace: event-driven-microservices
+spec:
+  selector:
+    app: order-service
+  ports:
+  - port: 80
+    targetPort: 3001
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-service
+  namespace: event-driven-microservices
+  labels:
+    app: inventory-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: inventory-service
+  template:
+    metadata:
+      labels:
+        app: inventory-service
+    spec:
+      containers:
+      - name: inventory-service
+        image: image-registry.openshift-image-registry.svc:5000/event-driven-microservices/inventory-service:latest
+        ports:
+        - containerPort: 3002
+        env:
+        - name: PORT
+          value: "3002"
+        - name: BROKER_URL
+          value: "http://broker-ingress.knative-eventing.svc.cluster.local/event-driven-microservices/default"
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3002
+          initialDelaySeconds: 15
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 3002
+          initialDelaySeconds: 5
+          periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-service
+  namespace: event-driven-microservices
+spec:
+  selector:
+    app: inventory-service
+  ports:
+  - port: 80
+    targetPort: 3002
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification-service
+  namespace: event-driven-microservices
+  labels:
+    app: notification-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: notification-service
+  template:
+    metadata:
+      labels:
+        app: notification-service
+    spec:
+      containers:
+      - name: notification-service
+        image: image-registry.openshift-image-registry.svc:5000/event-driven-microservices/notification-service:latest
+        ports:
+        - containerPort: 3003
+        env:
+        - name: PORT
+          value: "3003"
+        - name: BROKER_URL
+          value: "http://broker-ingress.knative-eventing.svc.cluster.local/event-driven-microservices/default"
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3003
+          initialDelaySeconds: 15
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 3003
+          initialDelaySeconds: 5
+          periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: notification-service
+  namespace: event-driven-microservices
+spec:
+  selector:
+    app: notification-service
+  ports:
+  - port: 80
+    targetPort: 3003
+  type: ClusterIP
+Subtask 2.3: Configure Knative Eventing Broker and Triggers
+Create knative-broker.yaml:
+
+# deployment/knative-broker.yaml
+apiVersion: eventing.knative.dev/v1
+kind: Broker
+metadata:
+  name: default
+  namespace: event-driven-microservices
+Create knative-triggers.yaml:
+
+# deployment/knative-triggers.yaml
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-created-to-inventory
+  namespace: event-driven-microservices
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: com.example.order.created
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: inventory-service
+    uri: /events
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-created-to-notification
+  namespace: event-driven-microservices
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: com.example.order.created
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: notification-service
+    uri: /events
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: inventory-reserved-to-order
+  namespace: event-driven-microservices
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: com.example.inventory.reserved
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: order-service
+    uri: /events
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-updated-to-notification
+  namespace: event-driven-microservices
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: com.example.order.updated
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: notification-service
+    uri: /events
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: inventory-checked-to-notification
+  namespace: event-driven-microservices
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: com.example.inventory.checked
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: notification-service
+    uri: /events
+Deliverable: five YAML files exist in deployment/: namespace.yaml, services-deployment.yaml, knative-broker.yaml, knative-triggers.yaml, and (created next) deploy.sh/build.sh.
+
+Subtask 2.4: Build and Deploy the Services
+Create deployment/build.sh to build and push all three container images. This script must be run from the deployment directory, and it builds using the project root as context so the shared/ folder is included:
+
+# deployment/build.sh
+#!/bin/bash
+
+set -e
+
+REGISTRY="image-registry.openshift-image-registry.svc:5000"
+NAMESPACE="event-driven-microservices"
+TAG="latest"
+PROJECT_ROOT="$(cd .. && pwd)"
+
+echo "Logging in to the internal OpenShift registry..."
+oc registry login
+
+echo "Building and pushing order-service..."
+docker build -t ${REGISTRY}/${NAMESPACE}/order-service:${TAG} \
+  -f ${PROJECT_ROOT}/services/order-service/Dockerfile \
+  ${PROJECT_ROOT}
+docker push ${REGISTRY}/${NAMESPACE}/order-service:${TAG}
+
+echo "Building and pushing inventory-service..."
+docker build -t ${REGISTRY}/${NAMESPACE}/inventory-service:${TAG} \
+  -f ${PROJECT_ROOT}/services/inventory-service/Dockerfile \
+  ${PROJECT_ROOT}
+docker push ${REGISTRY}/${NAMESPACE}/inventory-service:${TAG}
+
+echo "Building and pushing notification-service..."
+docker build -t ${REGISTRY}/${NAMESPACE}/notification-service:${TAG} \
+  -f ${PROJECT_ROOT}/services/notification-service/Dockerfile \
+  ${PROJECT_ROOT}
+docker push ${REGISTRY}/${NAMESPACE}/notification-service:${TAG}
+
+echo "All images built and pushed successfully."
+Create deployment/deploy.sh to apply the manifests and verify the rollout:
+
+# deployment/deploy.sh
+#!/bin/bash
+
+set -e
+
+NAMESPACE="event-driven-microservices"
+
+echo "Applying namespace..."
+oc apply -f namespace.yaml
+
+echo "Switching to project ${NAMESPACE}..."
+oc project ${NAMESPACE}
+
+echo "Applying Knative broker..."
+oc apply -f knative-broker.yaml
+
+echo "Applying service deployments..."
+oc apply -f services-deployment.yaml
+
+echo "Waiting for deployments to become available..."
+oc rollout status deployment/order-service -n ${NAMESPACE} --timeout=180s
+oc rollout status deployment/inventory-service -n ${NAMESPACE} --timeout=180s
+oc rollout status deployment/notification-service -n ${NAMESPACE} --timeout=180s
+
+echo "Applying Knative triggers..."
+oc apply -f knative-triggers.yaml
+
+echo "Deployment complete. Current pods:"
+oc get pods -n ${NAMESPACE}
+
+echo "Current triggers:"
+oc get triggers -n ${NAMESPACE}
+Make both scripts executable and run them:
+
+chmod +x build.sh deploy.sh
+./build.sh
+./deploy.sh
+Deliverable: oc get pods -n event-driven-microservices shows three pods (order-service, inventory-service, notification-service) in Running state with READY 1/1, and oc get triggers -n event-driven-microservices lists five triggers, each with READY status True.
+
+Subtask 2.5: Test the End-to-End Event Flow
+Expose the order service temporarily to submit a test order, using a local port-forward so no external route is required:
+
+oc port-forward svc/order-service 3001:80 -n event-driven-microservices &
+
+sleep 3
+
+curl -X POST http://localhost:3001/orders \
+  -H "Content-Type: application/json" \
+  -d '{
+    "customerId": "cust-1001",
+    "totalAmount": 129.99,
+    "items": [
+      { "id": "item-1", "quantity": 1 },
+      { "id": "item-2", "quantity": 2 }
+    ]
+  }'
+Expected result: the response is 201 Created with a JSON body containing the new order's id, status: "created", and the submitted items.
+
+Verify the event propagated through the broker and triggers by checking the logs of the downstream services:
+
+oc logs deployment/inventory-service -n event-driven-microservices --tail=20
+oc logs deployment/notification-service -n event-driven-microservices --tail=20
+Expected result: the inventory-service log shows Received event: com.example.order.created followed by Processing inventory check for order: <order-id>. The notification-service log shows Received event: com.example.order.created followed by a line beginning Notification created: Order <order-id> has been created.
+
+Stop the port-forward when finished:
+
+kill %1
+Expected Outcomes
+Three independently deployable Node.js microservices that communicate exclusively through CloudEvents-shaped HTTP events
+A working Knative Broker and Trigger configuration on OpenShift that routes events by type attribute without any service knowing about the others directly
+A repeatable build/deploy pipeline (build.sh and deploy.sh) that produces a verified, running deployment with observable event flow in the pod logs
+Troubleshooting
+Symptom: oc rollout status times out waiting for a deployment. Diagnostic hint: run oc describe pod <pod-name> -n event-driven-microservices and check the Events section for image pull errors or failing readiness probes; confirm the image was pushed to the correct registry path referenced in services-deployment.yaml.
+Symptom: an order is created successfully but no logs appear in inventory-service or notification-service. Diagnostic hint: run oc get triggers -n event-driven-microservices -o wide and confirm each trigger's READY column is True; also confirm the BROKER_URL environment variable on order-service matches the actual broker's ingress hostname returned by oc get broker default -n event-driven-microservices -o jsonpath='{.status.address.url}'.
+Conclusion
+In this lab, students built a small event-driven order-processing system composed of three Node.js microservices that communicate entirely through CloudEvents published to a Knative Broker, rather than through direct service-to-service calls. Students configured Knative Triggers to filter and route events by type, containerized each service, and deployed the full system to OpenShift using a build script and a deploy script that verifies each rollout before wiring up the event routing. By submitting a test order and tracing its effects through the inventory and notification service logs, students confirmed that the event flow â order created, inventory checked and reserved, order updated, and notifications generated â worked end to end without any service holding a direct reference to another. As a next step, students can extend this system by adding a Dead Letter Sink to the Broker for failed event deliveries, introducing a Knative Channel with multiple subscribers for fan-out scenarios, or adding retry and circuit-breaker logic to the publishEvent functions to make the architecture more resilient to transient broker or network failures.
