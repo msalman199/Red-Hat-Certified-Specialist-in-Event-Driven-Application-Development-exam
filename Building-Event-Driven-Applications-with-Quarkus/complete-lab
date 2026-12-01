@@ -1,0 +1,465 @@
+Lab 8: Building Event-Driven Applications with Quarkus
+Objectives
+By the end of this lab, you will be able to:
+
+Understand the fundamentals of event-driven architecture using Quarkus
+Create a Quarkus application that produces and consumes events using reactive messaging
+Configure a local Apache Kafka broker for event messaging and validate message flow
+Package the application as a container image and understand its OpenShift/Knative deployment path
+Troubleshoot common issues in event-driven microservices
+Prerequisites
+Before starting this lab, you should have:
+
+Basic knowledge of Java programming (Java 11 or higher)
+Understanding of microservices architecture concepts
+Familiarity with the Maven build tool
+Basic knowledge of containerization with Docker
+Basic understanding of Kubernetes/OpenShift fundamentals (namespaces, pods, services)
+Experience with REST APIs and JSON
+Basic understanding of publish/subscribe messaging concepts
+Required Tools and Technologies
+This lab assumes a pre-configured Linux-based practice environment (for example, an Al Nafi cloud machine or your own isolated VM) with the following already installed:
+
+Java 11 OpenJDK or higher
+Maven 3.8+
+Docker and Docker Compose
+curl
+Git
+Verify your environment before starting:
+
+java -version
+mvn -version
+docker --version
+docker compose version
+curl --version
+If any tool is missing, install it using your distribution's package manager before continuing. This lab focuses on the application and messaging layer, so all steps run against a local Kafka instance using Docker Compose. A short section at the end explains how the same artifact maps onto an OpenShift and Knative Eventing deployment, for reference in environments where a cluster is available.
+
+Task 1: Create a Quarkus Application with Event Messaging
+Subtask 1.1: Initialize the Quarkus Project
+Create a working directory and generate a new Quarkus project with the required extensions:
+mkdir -p ~/quarkus-events-lab
+cd ~/quarkus-events-lab
+
+mvn io.quarkus.platform:quarkus-maven-plugin:3.5.0:create \
+    -DprojectGroupId=com.example \
+    -DprojectArtifactId=event-driven-app \
+    -DclassName="com.example.EventResource" \
+    -Dpath="/events" \
+    -Dextensions="resteasy-reactive-jackson,smallrye-reactive-messaging-kafka,smallrye-health"
+Move into the generated project directory:
+cd event-driven-app
+Confirm the project structure was created correctly:
+find src -type f
+You should see EventResource.java under src/main/java/com/example, along with application.properties and test classes under src/test.
+
+Subtask 1.2: Configure Application Properties
+Open the configuration file:
+nano src/main/resources/application.properties
+Replace its contents with the following:
+# Application configuration
+quarkus.application.name=event-driven-app
+quarkus.http.port=8080
+
+# Kafka configuration
+kafka.bootstrap.servers=localhost:9092
+
+# Reactive messaging - outgoing channel (producer)
+mp.messaging.outgoing.events-out.connector=smallrye-kafka
+mp.messaging.outgoing.events-out.topic=user-events
+mp.messaging.outgoing.events-out.key.serializer=org.apache.kafka.common.serialization.StringSerializer
+mp.messaging.outgoing.events-out.value.serializer=org.apache.kafka.common.serialization.StringSerializer
+
+# Reactive messaging - incoming channel (consumer)
+mp.messaging.incoming.events-in.connector=smallrye-kafka
+mp.messaging.incoming.events-in.topic=user-events
+mp.messaging.incoming.events-in.key.deserializer=org.apache.kafka.common.serialization.StringDeserializer
+mp.messaging.incoming.events-in.value.deserializer=org.apache.kafka.common.serialization.StringDeserializer
+mp.messaging.incoming.events-in.group.id=event-consumer-group
+mp.messaging.incoming.events-in.auto.offset.reset=earliest
+
+# Health check UI
+quarkus.smallrye-health.ui.enable=true
+
+# Development mode logging
+%dev.quarkus.log.level=INFO
+%dev.quarkus.log.category."com.example".level=DEBUG
+Deliverable: a saved application.properties file containing both the events-out and events-in channel definitions. Running cat src/main/resources/application.properties should display the content above with no typos in property keys, since a misspelled mp.messaging.* key is silently ignored by Quarkus.
+
+Subtask 1.3: Create Event Data Models
+Create the model package and file:
+mkdir -p src/main/java/com/example/model
+nano src/main/java/com/example/model/UserEvent.java
+Add the following complete UserEvent class. Note the @JsonFormat annotation on the timestamp field, which forces a predictable ISO-8601-style string in JSON output regardless of the Jackson module configuration on the classpath:
+package com.example.model;
+
+import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
+import java.time.LocalDateTime;
+import java.util.Objects;
+
+public class UserEvent {
+
+    @JsonProperty("id")
+    private String id;
+
+    @JsonProperty("userId")
+    private String userId;
+
+    @JsonProperty("eventType")
+    private String eventType;
+
+    @JsonProperty("data")
+    private String data;
+
+    @JsonProperty("timestamp")
+    @JsonFormat(shape = JsonFormat.Shape.STRING, pattern = "yyyy-MM-dd'T'HH:mm:ss")
+    private LocalDateTime timestamp;
+
+    public UserEvent() {
+        this.timestamp = LocalDateTime.now();
+    }
+
+    public UserEvent(String id, String userId, String eventType, String data) {
+        this.id = id;
+        this.userId = userId;
+        this.eventType = eventType;
+        this.data = data;
+        this.timestamp = LocalDateTime.now();
+    }
+
+    public String getId() { return id; }
+    public void setId(String id) { this.id = id; }
+
+    public String getUserId() { return userId; }
+    public void setUserId(String userId) { this.userId = userId; }
+
+    public String getEventType() { return eventType; }
+    public void setEventType(String eventType) { this.eventType = eventType; }
+
+    public String getData() { return data; }
+    public void setData(String data) { this.data = data; }
+
+    public LocalDateTime getTimestamp() { return timestamp; }
+    public void setTimestamp(LocalDateTime timestamp) { this.timestamp = timestamp; }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        UserEvent userEvent = (UserEvent) o;
+        return Objects.equals(id, userEvent.id);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(id);
+    }
+
+    @Override
+    public String toString() {
+        return "UserEvent{" +
+                "id='" + id + '\'' +
+                ", userId='" + userId + '\'' +
+                ", eventType='" + eventType + '\'' +
+                ", data='" + data + '\'' +
+                ", timestamp=" + timestamp +
+                '}';
+    }
+}
+Deliverable: the UserEvent.java file compiles as part of the project (verified in Subtask 1.6) and serializes timestamp as a plain string such as "2024-01-15T10:30:00" rather than as a numeric array.
+
+Subtask 1.4: Create the Event Producer Service
+Create the service package and file:
+mkdir -p src/main/java/com/example/service
+nano src/main/java/com/example/service/EventProducerService.java
+Add the following class:
+package com.example.service;
+
+import com.example.model.UserEvent;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.smallrye.reactive.messaging.kafka.Record;
+import org.eclipse.microprofile.reactive.messaging.Channel;
+import org.eclipse.microprofile.reactive.messaging.Emitter;
+import org.jboss.logging.Logger;
+
+import javax.enterprise.context.ApplicationScoped;
+import javax.inject.Inject;
+import java.util.UUID;
+import java.util.concurrent.CompletionStage;
+
+@ApplicationScoped
+public class EventProducerService {
+
+    private static final Logger LOG = Logger.getLogger(EventProducerService.class);
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    @Inject
+    @Channel("events-out")
+    Emitter<Record<String, String>> eventEmitter;
+
+    public CompletionStage<Void> publishUserEvent(UserEvent userEvent) {
+        String eventKey = userEvent.getUserId();
+        String eventValue;
+        try {
+            eventValue = MAPPER.writeValueAsString(userEvent);
+        } catch (Exception e) {
+            LOG.errorf("Failed to serialize event: %s", e.getMessage());
+            CompletionStage<Void> failed = new java.util.concurrent.CompletableFuture<>();
+            ((java.util.concurrent.CompletableFuture<Void>) failed).completeExceptionally(e);
+            return failed;
+        }
+
+        LOG.infof("Publishing event: key=%s, value=%s", eventKey, eventValue);
+
+        return eventEmitter.send(Record.of(eventKey, eventValue))
+                .thenRun(() -> LOG.infof("Successfully published event for user: %s", userEvent.getUserId()));
+    }
+
+    public CompletionStage<Void> publishSimpleEvent(String userId, String eventType, String data) {
+        UserEvent event = new UserEvent(
+                UUID.randomUUID().toString(),
+                userId,
+                eventType,
+                data
+        );
+        return publishUserEvent(event);
+    }
+}
+Deliverable: EventProducerService compiles and uses Jackson's ObjectMapper to build well-formed JSON, avoiding manual string concatenation that could break on special characters in data.
+
+Subtask 1.5: Create the Event Consumer Service
+Create the file:
+nano src/main/java/com/example/service/EventConsumerService.java
+Add the following class:
+package com.example.service;
+
+import io.smallrye.reactive.messaging.kafka.Record;
+import org.eclipse.microprofile.reactive.messaging.Incoming;
+import org.jboss.logging.Logger;
+
+import javax.enterprise.context.ApplicationScoped;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+
+@ApplicationScoped
+public class EventConsumerService {
+
+    private static final Logger LOG = Logger.getLogger(EventConsumerService.class);
+
+    @Incoming("events-in")
+    public CompletionStage<Void> consumeUserEvent(Record<String, String> record) {
+        String key = record.key();
+        String value = record.value();
+
+        LOG.infof("Received event: key=%s, value=%s", key, value);
+
+        return processEvent(key, value)
+                .whenComplete((result, throwable) -> {
+                    if (throwable != null) {
+                        LOG.errorf("Error processing event for user %s: %s", key, throwable.getMessage());
+                    } else {
+                        LOG.infof("Successfully processed event for user: %s", key);
+                    }
+                });
+    }
+
+    private CompletionStage<Void> processEvent(String userId, String eventData) {
+        return CompletableFuture.runAsync(() -> {
+            LOG.infof("Processing event for user %s: %s", userId, eventData);
+            // In a production system this is where you would update a database,
+            // call a downstream service, or trigger a workflow.
+        });
+    }
+}
+Deliverable: EventConsumerService compiles and logs every message read from the user-events topic through the events-in channel.
+
+Subtask 1.6: Create REST API Endpoints
+Replace the generated resource class:
+nano src/main/java/com/example/EventResource.java
+Replace its contents with the following:
+package com.example;
+
+import com.example.model.UserEvent;
+import com.example.service.EventProducerService;
+import org.jboss.logging.Logger;
+
+import javax.inject.Inject;
+import javax.ws.rs.Consumes;
+import javax.ws.rs.GET;
+import javax.ws.rs.POST;
+import javax.ws.rs.Path;
+import javax.ws.rs.Produces;
+import javax.ws.rs.QueryParam;
+import javax.ws.rs.core.MediaType;
+import javax.ws.rs.core.Response;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+
+@Path("/events")
+@Produces(MediaType.APPLICATION_JSON)
+@Consumes(MediaType.APPLICATION_JSON)
+public class EventResource {
+
+    private static final Logger LOG = Logger.getLogger(EventResource.class);
+
+    @Inject
+    EventProducerService eventProducerService;
+
+    @GET
+    @Path("/health")
+    public Response health() {
+        return Response.ok()
+                .entity("{\"status\":\"UP\",\"service\":\"event-driven-app\"}")
+                .build();
+    }
+
+    @POST
+    @Path("/publish")
+    public CompletionStage<Response> publishEvent(UserEvent event) {
+        LOG.infof("Received request to publish event: %s", event);
+
+        if (event.getId() == null || event.getId().isEmpty()) {
+            event.setId(UUID.randomUUID().toString());
+        }
+
+        return eventProducerService.publishUserEvent(event)
+                .thenApply(result -> Response.accepted()
+                        .entity("{\"message\":\"Event published successfully\",\"eventId\":\"" + event.getId() + "\"}")
+                        .build())
+                .exceptionally(throwable -> Response.status(Response.Status.INTERNAL_SERVER_ERROR)
+                        .entity("{\"error\":\"Failed to publish event: " + throwable.getMessage() + "\"}")
+                        .build());
+    }
+
+    @POST
+    @Path("/publish/simple")
+    public CompletionStage<Response> publishSimpleEvent(
+            @QueryParam("userId") String userId,
+            @QueryParam("eventType") String eventType,
+            @QueryParam("data") String data) {
+
+        if (userId == null || eventType == null) {
+            return CompletableFuture.completedFuture(
+                    Response.status(Response.Status.BAD_REQUEST)
+                            .entity("{\"error\":\"userId and eventType are required\"}")
+                            .build()
+            );
+        }
+
+        LOG.infof("Publishing simple event: userId=%s, eventType=%s, data=%s", userId, eventType, data);
+
+        return eventProducerService.publishSimpleEvent(userId, eventType, data != null ? data : "")
+                .thenApply(result -> Response.accepted()
+                        .entity("{\"message\":\"Simple event published successfully\",\"userId\":\"" + userId + "\"}")
+                        .build())
+                .exceptionally(throwable -> Response.status(Response.Status.INTERNAL_SERVER_ERROR)
+                        .entity("{\"error\":\"Failed to publish event: " + throwable.getMessage() + "\"}")
+                        .build());
+    }
+}
+Deliverable: compile the project to confirm there are no errors:
+
+mvn compile -q
+Expected result: the command completes with no output and exit code 0, meaning all four Java classes compile together correctly.
+
+Task 2: Run and Verify the Event-Driven System Locally
+Subtask 2.1: Start a Local Kafka Broker
+Create a Docker Compose file for a single-node Kafka broker in KRaft mode (no separate Zookeeper container required):
+nano docker-compose.yml
+Add the following content:
+version: '3.8'
+services:
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    hostname: kafka
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_LISTENERS: PLAINTEXT://kafka:29092,CONTROLLER://kafka:29093,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+Start the broker and confirm it is running:
+docker compose up -d
+docker compose ps
+Expected result: the kafka container shows a state of Up (or running).
+
+Deliverable: docker compose ps output listing the kafka container as running and healthy.
+
+Subtask 2.2: Run the Application and Publish Events
+In the project directory, start Quarkus in development mode:
+mvn quarkus:dev
+Leave this terminal open; Quarkus will print startup logs and stay attached to the console.
+
+In a second terminal, check the health endpoint:
+curl -s http://localhost:8080/events/health
+Expected result: {"status":"UP","service":"event-driven-app"}.
+
+Publish a simple event using query parameters:
+curl -s -X POST "http://localhost:8080/events/publish/simple?userId=user123&eventType=USER_CREATED&data=test-data"
+Expected result: an HTTP 202 response body similar to {"message":"Simple event published successfully","userId":"user123"}.
+
+Publish a full JSON event:
+curl -s -X POST http://localhost:8080/events/publish \
+  -H "Content-Type: application/json" \
+  -d '{
+    "userId": "user456",
+    "eventType": "USER_UPDATED",
+    "data": "Updated user profile"
+  }'
+Expected result: an HTTP 202 response containing a generated eventId.
+
+Deliverable: both curl commands return HTTP 202 responses, and the mvn quarkus:dev terminal shows log lines from both EventProducerService ("Publishing event...", "Successfully published event...") and EventConsumerService ("Received event...", "Successfully processed event..."), confirming the full produce-and-consume loop works end to end on the same user-events topic.
+
+Subtask 2.3: Verify Messages Directly in Kafka
+In a third terminal, read messages from the topic directly using the Kafka console consumer bundled in the broker's container:
+docker exec -it kafka kafka-console-consumer \
+  --bootstrap-server localhost:9092 \
+  --topic user-events \
+  --from-beginning \
+  --max-messages 2
+Expected result: two JSON lines are printed, each matching the events published in Subtask 2.2, with timestamp rendered as a plain string such as "2024-01-15T10:30:00".
+
+Confirm the topic and consumer group were created automatically:
+docker exec -it kafka kafka-topics --bootstrap-server localhost:9092 --list
+docker exec -it kafka kafka-consumer-groups --bootstrap-server localhost:9092 --list
+Expected result: user-events appears in the topic list, and event-consumer-group appears in the consumer group list.
+
+Deliverable: raw JSON messages retrieved directly from Kafka, independent of the Quarkus consumer, proving the producer correctly writes to the topic and the timestamp format is JSON-safe.
+
+Subtask 2.4: Package the Application as a Container Image
+Stop mvn quarkus:dev with Ctrl+C, then add the container image extension:
+mvn quarkus:add-extension -Dextensions="container-image-docker"
+Build the application and its container image:
+mvn clean package -Dquarkus.container-image.build=true \
+  -Dquarkus.container-image.group=example \
+  -Dquarkus.container-image.name=event-driven-app \
+  -Dquarkus.container-image.tag=1.0.0
+Confirm the image was built:
+docker images | grep event-driven-app
+Expected result: an image named example/event-driven-app with tag 1.0.0 is listed.
+
+Deliverable: a locally built container image ready to be pushed to a registry and deployed. In an environment with access to an OpenShift cluster with Knative Eventing and the Strimzi Kafka Operator installed, this same image would be pushed to the cluster's image registry, deployed as an OpenShift Deployment or Knative Service, and wired to a Kafka Broker and Trigger so that messages on the user-events topic are delivered as CloudEvents to a subscriber. The reactive messaging configuration in application.properties requires no code changes for that scenario, only a %prod.kafka.bootstrap.servers override pointing at the in-cluster Kafka bootstrap service.
+
+Expected Outcomes
+A working Quarkus application that exposes REST endpoints to publish UserEvent messages, produces them to Kafka using SmallRye Reactive Messaging, and consumes them asynchronously in the same process
+A validated, JSON-safe event model where timestamps serialize as predictable ISO-8601-style strings
+A packaged container image of the application, demonstrating the artifact that would be promoted to OpenShift and connected to Knative Eventing in a full cluster environment
+Troubleshooting
+Issue 1: No consumer log messages appear after publishing an event. Diagnostic hint: check that mp.messaging.incoming.events-in.topic and mp.messaging.outgoing.events-out.topic in application.properties both point to user-events; a mismatch means the producer and consumer are talking to different topics even though the application starts without errors.
+
+Issue 2: mvn quarkus:dev fails to connect to Kafka on startup. Diagnostic hint: run docker compose ps to confirm the kafka container is Up, and check docker compose logs kafka for controller quorum errors; Quarkus retries the connection but will keep logging warnings if kafka.bootstrap.servers does not match the port published in docker-compose.yml.
+
+Conclusion
+In this lab, you built a complete event-driven microservice with Quarkus, using SmallRye Reactive Messaging to produce and consume JSON events over a local Apache Kafka broker running in Docker. You defined a JSON-safe event model, exposed REST endpoints to trigger event publication, verified message flow both through application logs and by reading raw messages directly from Kafka, and packaged the finished application as a container image suitable for deployment to OpenShift and integration with Knative Eventing. Along the way you practiced diagnosing common event-driven pitfalls, such as topic name mismatches and broker connectivity issues, which are the same classes of problems you will encounter when operating these systems in production. From here, natural next steps include adding structured error handling and dead-letter topics for failed message processing, exposing Micrometer metrics for producer and consumer throughput, and completing the OpenShift deployment by installing the Strimzi Kafka Operator and Knative Eventing on a real cluster to route events through a Broker and Trigger to one or more subscriber services.
