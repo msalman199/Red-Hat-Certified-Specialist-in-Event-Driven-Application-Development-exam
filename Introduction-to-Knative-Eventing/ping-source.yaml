@@ -1,0 +1,14 @@
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: ping-source
+  namespace: knative-eventing-lab
+spec:
+  schedule: "*/2 * * * *"
+  contentType: "application/json"
+  data: '{"message": "Hello from PingSource!", "timestamp": "TIMESTAMP_PLACEHOLDER"}'
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default

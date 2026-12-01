@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: event-sender
+  namespace: knative-eventing-lab
+spec:
+  containers:
+  - name: sender
+    image: curlimages/curl:latest
+    command: ["/bin/sh"]
+    args:
+    - -c
+    - |
+      # Send a ping-type event
+      curl -X POST http://broker-ingress.knative-eventing.svc.cluster.local/knative-eventing-lab/default \
+        -H "Content-Type: application/json" \
+        -H "Ce-Specversion: 1.0" \
+        -H "Ce-Type: dev.knative.sources.ping" \
+        -H "Ce-Source: manual-test" \
+        -H "Ce-Id: manual-ping-$(date +%s)" \
+        -d '{"message": "Manual ping event"}' && echo "Ping event sent"
+      
+      sleep 5
+      
+      # Send a custom event type
+      curl -X POST http://broker-ingress.knative-eventing.svc.cluster.local/knative-eventing-lab/default \
+        -H "Content-Type: application/json" \
+        -H "Ce-Specversion: 1.0" \
+        -H "Ce-Type: com.example.custom" \
+        -H "Ce-Source: manual-test" \
+        -H "Ce-Id: manual-custom-$(date +%s)" \
+        -d '{"message": "Custom event type"}' && echo "Custom event sent"
+      
+      sleep 30
+  restartPolicy: Never

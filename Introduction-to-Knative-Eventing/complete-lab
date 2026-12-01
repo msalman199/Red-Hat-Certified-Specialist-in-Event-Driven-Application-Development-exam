@@ -1,0 +1,695 @@
+Lab 4: Introduction to Knative Eventing
+Objectives
+By the end of this lab, you will be able to:
+
+Install and configure Knative Eventing on OpenShift
+Understand the core concepts of event-driven architecture
+Set up and manage Kubernetes event sources
+Create and configure CloudEvents sources
+Deploy event consumers and verify event flow
+Troubleshoot common Knative Eventing issues
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with OpenShift CLI (oc) commands
+Knowledge of YAML configuration files
+Understanding of containerization concepts
+Basic command-line interface experience
+Required Knowledge Areas
+Kubernetes Fundamentals: Understanding of namespaces, resources, and kubectl/oc commands
+Event-Driven Architecture: Basic concepts of publishers, subscribers, and message brokers
+YAML Syntax: Ability to read and modify YAML configuration files
+Container Technology: Understanding of container images and registries
+Lab Environment Setup
+Good News! Al Nafi provides you with ready-to-use Linux-based cloud machines. Simply click Start Lab to begin - no need to build your own virtual machine or install any software locally.
+
+Your lab environment includes:
+
+Pre-configured OpenShift cluster
+Administrative access to the cluster
+All necessary CLI tools pre-installed
+Internet connectivity for downloading components
+Task 1: Install Knative Eventing on OpenShift
+Subtask 1.1: Verify OpenShift Cluster Access
+First, let's ensure you have proper access to your OpenShift cluster and understand the current state.
+
+Login to your OpenShift cluster:
+oc login --token=<your-token> --server=<your-server-url>
+Verify cluster access and check current projects:
+oc whoami
+oc get projects
+oc cluster-info
+Check if Knative Serving is already installed (prerequisite for Eventing):
+oc get pods -n knative-serving
+If Knative Serving is not installed, you'll need to install it first as Eventing depends on it.
+
+Subtask 1.2: Install Knative Serving (if not present)
+Create the knative-serving namespace:
+oc create namespace knative-serving
+Install Knative Serving CRDs:
+oc apply -f https://github.com/knative/serving/releases/download/knative-v1.12.0/serving-crds.yaml
+Install Knative Serving core components:
+oc apply -f https://github.com/knative/serving/releases/download/knative-v1.12.0/serving-core.yaml
+Wait for Knative Serving to be ready:
+oc wait --for=condition=Ready pod --all -n knative-serving --timeout=300s
+Subtask 1.3: Install Knative Eventing
+Now let's install the main component for this lab - Knative Eventing.
+
+Create the knative-eventing namespace:
+oc create namespace knative-eventing
+Install Knative Eventing CRDs:
+oc apply -f https://github.com/knative/eventing/releases/download/knative-v1.12.0/eventing-crds.yaml
+Install Knative Eventing core components:
+oc apply -f https://github.com/knative/eventing/releases/download/knative-v1.12.0/eventing-core.yaml
+Verify the installation:
+oc get pods -n knative-eventing
+You should see pods like:
+
+eventing-controller
+eventing-webhook
+imc-controller
+imc-dispatcher
+Wait for all components to be ready:
+oc wait --for=condition=Ready pod --all -n knative-eventing --timeout=300s
+Subtask 1.4: Install Additional Eventing Components
+Install the in-memory channel implementation:
+oc apply -f https://github.com/knative/eventing/releases/download/knative-v1.12.0/in-memory-channel.yaml
+Install the MT Channel Broker:
+oc apply -f https://github.com/knative/eventing/releases/download/knative-v1.12.0/mt-channel-broker.yaml
+Verify all eventing components are running:
+oc get pods -n knative-eventing
+oc get crd | grep knative
+Task 2: Set up Event Sources
+Subtask 2.1: Create a Working Namespace
+Let's create a dedicated namespace for our eventing experiments.
+
+Create and switch to a new namespace:
+oc create namespace knative-eventing-lab
+oc project knative-eventing-lab
+Verify you're in the correct namespace:
+oc config current-context
+oc project
+Subtask 2.2: Set up Kubernetes Events Source
+Kubernetes Events Source allows you to consume Kubernetes cluster events as CloudEvents.
+
+Create a Kubernetes Events Source configuration file:
+cat > k8s-events-source.yaml << 'EOF'
+apiVersion: sources.knative.dev/v1
+kind: ApiServerSource
+metadata:
+  name: k8s-events-source
+  namespace: knative-eventing-lab
+spec:
+  serviceAccountName: events-sa
+  mode: Resource
+  resources:
+  - apiVersion: v1
+    kind: Event
+  sink:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-display
+EOF
+Create a service account for the events source:
+cat > events-sa.yaml << 'EOF'
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: events-sa
+  namespace: knative-eventing-lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: event-watcher
+rules:
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k8s-ra-event-watcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: event-watcher
+subjects:
+- kind: ServiceAccount
+  name: events-sa
+  namespace: knative-eventing-lab
+EOF
+Apply the service account configuration:
+oc apply -f events-sa.yaml
+Subtask 2.3: Create an Event Display Service
+We need a service to receive and display the events.
+
+Create an event display service:
+cat > event-display.yaml << 'EOF'
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: event-display
+  namespace: knative-eventing-lab
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+    spec:
+      containers:
+      - image: gcr.io/knative-releases/knative.dev/eventing/cmd/event_display
+        name: event-display
+        ports:
+        - containerPort: 8080
+        env:
+        - name: PORT
+          value: "8080"
+EOF
+Deploy the event display service:
+oc apply -f event-display.yaml
+Wait for the service to be ready:
+oc wait --for=condition=Ready ksvc/event-display --timeout=300s
+Verify the service is running:
+oc get ksvc event-display
+oc get pods | grep event-display
+Subtask 2.4: Deploy the Kubernetes Events Source
+Apply the Kubernetes Events Source:
+oc apply -f k8s-events-source.yaml
+Verify the source is created:
+oc get apiserversource
+oc describe apiserversource k8s-events-source
+Check the source status:
+oc get apiserversource k8s-events-source -o yaml
+Subtask 2.5: Test Kubernetes Events Source
+Let's generate some Kubernetes events to test our setup.
+
+Create a test pod to generate events:
+cat > test-pod.yaml << 'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: test-event-generator
+  namespace: knative-eventing-lab
+spec:
+  containers:
+  - name: test-container
+    image: busybox
+    command: ['sh', '-c', 'echo "Hello from test pod" && sleep 30']
+  restartPolicy: Never
+EOF
+Deploy the test pod:
+oc apply -f test-pod.yaml
+Check the logs of the event-display service to see received events:
+# Get the pod name for event-display
+EVENT_DISPLAY_POD=$(oc get pods -l serving.knative.dev/service=event-display -o jsonpath='{.items[0].metadata.name}')
+
+# Check the logs
+oc logs $EVENT_DISPLAY_POD -c user-container
+Generate more events by scaling a deployment:
+oc create deployment nginx --image=nginx:latest
+oc scale deployment nginx --replicas=3
+oc scale deployment nginx --replicas=1
+Check logs again for new events:
+oc logs $EVENT_DISPLAY_POD -c user-container --tail=20
+Task 3: Set up CloudEvents Sources
+Subtask 3.1: Create a Custom CloudEvents Source
+Let's create a custom source that generates CloudEvents.
+
+Create a CloudEvents generator deployment:
+cat > cloudevents-generator.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudevents-generator
+  namespace: knative-eventing-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cloudevents-generator
+  template:
+    metadata:
+      labels:
+        app: cloudevents-generator
+    spec:
+      containers:
+      - name: generator
+        image: curlimages/curl:latest
+        command: ["/bin/sh"]
+        args:
+        - -c
+        - |
+          while true; do
+            curl -X POST http://event-display.knative-eventing-lab.svc.cluster.local \
+              -H "Content-Type: application/json" \
+              -H "Ce-Specversion: 1.0" \
+              -H "Ce-Type: com.example.custom.event" \
+              -H "Ce-Source: custom-generator" \
+              -H "Ce-Id: $(date +%s)" \
+              -H "Ce-Time: $(date -Iseconds)" \
+              -d '{"message": "Hello from custom CloudEvents generator", "timestamp": "'$(date)'"}' || true
+            sleep 30
+          done
+EOF
+Deploy the CloudEvents generator:
+oc apply -f cloudevents-generator.yaml
+Verify the deployment:
+oc get deployment cloudevents-generator
+oc get pods -l app=cloudevents-generator
+Subtask 3.2: Create a Broker for Event Routing
+Brokers provide a way to route events to multiple subscribers.
+
+Create a broker configuration:
+cat > default-broker.yaml << 'EOF'
+apiVersion: eventing.knative.dev/v1
+kind: Broker
+metadata:
+  name: default
+  namespace: knative-eventing-lab
+spec:
+  config:
+    apiVersion: v1
+    kind: ConfigMap
+    name: config-br-default-channel
+    namespace: knative-eventing
+EOF
+Apply the broker configuration:
+oc apply -f default-broker.yaml
+Verify the broker is ready:
+oc get broker default
+oc describe broker default
+Subtask 3.3: Create a PingSource for Regular Events
+PingSource generates events on a schedule, useful for testing and cron-like functionality.
+
+Create a PingSource configuration:
+cat > ping-source.yaml << 'EOF'
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: ping-source
+  namespace: knative-eventing-lab
+spec:
+  schedule: "*/2 * * * *"
+  contentType: "application/json"
+  data: '{"message": "Hello from PingSource!", "timestamp": "TIMESTAMP_PLACEHOLDER"}'
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default
+EOF
+Deploy the PingSource:
+oc apply -f ping-source.yaml
+Verify the PingSource:
+oc get pingsource ping-source
+oc describe pingsource ping-source
+Subtask 3.4: Create Triggers for Event Filtering
+Triggers allow you to filter events from a broker to specific subscribers.
+
+Create a trigger for ping events:
+cat > ping-trigger.yaml << 'EOF'
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: ping-trigger
+  namespace: knative-eventing-lab
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: dev.knative.sources.ping
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-display
+EOF
+Apply the trigger:
+oc apply -f ping-trigger.yaml
+Create another event display service for different event types:
+cat > event-display-2.yaml << 'EOF'
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: event-display-2
+  namespace: knative-eventing-lab
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+    spec:
+      containers:
+      - image: gcr.io/knative-releases/knative.dev/eventing/cmd/event_display
+        name: event-display-2
+        ports:
+        - containerPort: 8080
+        env:
+        - name: PORT
+          value: "8080"
+EOF
+Deploy the second event display service:
+oc apply -f event-display-2.yaml
+oc wait --for=condition=Ready ksvc/event-display-2 --timeout=300s
+Create a trigger for Kubernetes events:
+cat > k8s-events-trigger.yaml << 'EOF'
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: k8s-events-trigger
+  namespace: knative-eventing-lab
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: dev.knative.apiserver.resource.update
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-display-2
+EOF
+Apply the Kubernetes events trigger:
+oc apply -f k8s-events-trigger.yaml
+Task 4: Verify Event Flow and Troubleshooting
+Subtask 4.1: Monitor Event Flow
+Check all eventing resources:
+oc get apiserversource,pingsource,broker,trigger,ksvc -n knative-eventing-lab
+Monitor logs from both event display services:
+# Terminal 1 - Monitor first event display
+EVENT_DISPLAY_POD_1=$(oc get pods -l serving.knative.dev/service=event-display -o jsonpath='{.items[0].metadata.name}')
+oc logs -f $EVENT_DISPLAY_POD_1 -c user-container
+
+# Terminal 2 - Monitor second event display (open in another terminal)
+EVENT_DISPLAY_POD_2=$(oc get pods -l serving.knative.dev/service=event-display-2 -o jsonpath='{.items[0].metadata.name}')
+oc logs -f $EVENT_DISPLAY_POD_2 -c user-container
+Generate test events:
+# Create and delete pods to generate Kubernetes events
+oc run test-pod-1 --image=busybox --restart=Never -- sleep 10
+oc run test-pod-2 --image=busybox --restart=Never -- sleep 10
+sleep 15
+oc delete pod test-pod-1 test-pod-2
+Subtask 4.2: Troubleshooting Common Issues
+Check the status of all components:
+# Check eventing pods
+oc get pods -n knative-eventing
+
+# Check serving pods
+oc get pods -n knative-serving
+
+# Check your lab namespace
+oc get pods -n knative-eventing-lab
+Verify broker status:
+oc get broker default -o yaml
+oc describe broker default
+Check trigger status:
+oc get triggers
+oc describe trigger ping-trigger
+oc describe trigger k8s-events-trigger
+Verify source status:
+oc describe pingsource ping-source
+oc describe apiserversource k8s-events-source
+Common troubleshooting commands:
+# Check events in the namespace
+oc get events --sort-by=.metadata.creationTimestamp
+
+# Check service account permissions
+oc describe sa events-sa
+
+# Verify network policies (if any)
+oc get networkpolicies
+
+# Check resource quotas
+oc describe quota
+Subtask 4.3: Test Event Filtering
+Send a custom CloudEvent to the broker:
+# Get the broker URL
+BROKER_URL=$(oc get broker default -o jsonpath='{.status.address.url}')
+echo "Broker URL: $BROKER_URL"
+
+# Create a test pod to send events
+cat > event-sender.yaml << 'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: event-sender
+  namespace: knative-eventing-lab
+spec:
+  containers:
+  - name: sender
+    image: curlimages/curl:latest
+    command: ["/bin/sh"]
+    args:
+    - -c
+    - |
+      # Send a ping-type event
+      curl -X POST http://broker-ingress.knative-eventing.svc.cluster.local/knative-eventing-lab/default \
+        -H "Content-Type: application/json" \
+        -H "Ce-Specversion: 1.0" \
+        -H "Ce-Type: dev.knative.sources.ping" \
+        -H "Ce-Source: manual-test" \
+        -H "Ce-Id: manual-ping-$(date +%s)" \
+        -d '{"message": "Manual ping event"}' && echo "Ping event sent"
+      
+      sleep 5
+      
+      # Send a custom event type
+      curl -X POST http://broker-ingress.knative-eventing.svc.cluster.local/knative-eventing-lab/default \
+        -H "Content-Type: application/json" \
+        -H "Ce-Specversion: 1.0" \
+        -H "Ce-Type: com.example.custom" \
+        -H "Ce-Source: manual-test" \
+        -H "Ce-Id: manual-custom-$(date +%s)" \
+        -d '{"message": "Custom event type"}' && echo "Custom event sent"
+      
+      sleep 30
+  restartPolicy: Never
+EOF
+Deploy and run the event sender:
+oc apply -f event-sender.yaml
+oc logs event-sender -f
+Verify events are received by appropriate services:
+# Check logs of event-display (should receive ping events)
+oc logs $EVENT_DISPLAY_POD_1 -c user-container --tail=10
+
+# Check logs of event-display-2 (should receive k8s events)
+oc logs $EVENT_DISPLAY_POD_2 -c user-container --tail=10
+Task 5: Advanced Event Source Configuration
+Subtask 5.1: Create a ContainerSource
+ContainerSource allows you to run custom containers as event sources.
+
+Create a ContainerSource configuration:
+cat > container-source.yaml << 'EOF'
+apiVersion: sources.knative.dev/v1
+kind: ContainerSource
+metadata:
+  name: heartbeat-source
+  namespace: knative-eventing-lab
+spec:
+  template:
+    spec:
+      containers:
+      - image: gcr.io/knative-releases/knative.dev/eventing/cmd/heartbeats
+        name: heartbeats
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        args:
+        - --period=10s
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default
+EOF
+Deploy the ContainerSource:
+oc apply -f container-source.yaml
+Verify the ContainerSource:
+oc get containersource heartbeat-source
+oc describe containersource heartbeat-source
+Subtask 5.2: Create a Trigger for Heartbeat Events
+Create a trigger for heartbeat events:
+cat > heartbeat-trigger.yaml << 'EOF'
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: heartbeat-trigger
+  namespace: knative-eventing-lab
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: dev.knative.eventing.samples.heartbeat
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-display
+EOF
+Apply the heartbeat trigger:
+oc apply -f heartbeat-trigger.yaml
+Monitor heartbeat events:
+oc logs $EVENT_DISPLAY_POD_1 -c user-container --tail=20 -f
+Task 6: Event Source Management and Cleanup
+Subtask 6.1: Review All Created Resources
+List all eventing resources:
+echo "=== Sources ==="
+oc get apiserversource,pingsource,containersource
+
+echo "=== Brokers ==="
+oc get broker
+
+echo "=== Triggers ==="
+oc get trigger
+
+echo "=== Services ==="
+oc get ksvc
+
+echo "=== Deployments ==="
+oc get deployment
+Check resource status:
+oc get apiserversource k8s-events-source -o yaml | grep -A 10 status:
+oc get pingsource ping-source -o yaml | grep -A 10 status:
+oc get containersource heartbeat-source -o yaml | grep -A 10 status:
+Subtask 6.2: Performance and Scaling Verification
+Check resource usage:
+oc top pods -n knative-eventing-lab
+oc describe nodes | grep -A 5 "Allocated resources"
+Verify auto-scaling behavior:
+# Check current replicas
+oc get pods -l serving.knative.dev/service=event-display
+
+# Generate load (optional)
+for i in {1..10}; do
+  oc run load-test-$i --image=busybox --restart=Never -- sleep 5 &
+done
+
+# Wait and check scaling
+sleep 30
+oc get pods -l serving.knative.dev/service=event-display
+Subtask 6.3: Export Configuration for Backup
+Export all configurations:
+mkdir -p knative-eventing-backup
+
+# Export sources
+oc get apiserversource k8s-events-source -o yaml > knative-eventing-backup/k8s-events-source.yaml
+oc get pingsource ping-source -o yaml > knative-eventing-backup/ping-source.yaml
+oc get containersource heartbeat-source -o yaml > knative-eventing-backup/heartbeat-source.yaml
+
+# Export broker and triggers
+oc get broker default -o yaml > knative-eventing-backup/default-broker.yaml
+oc get trigger -o yaml > knative-eventing-backup/triggers.yaml
+
+# Export services
+oc get ksvc -o yaml > knative-eventing-backup/services.yaml
+
+echo "Configuration backup completed in knative-eventing-backup/ directory"
+ls -la knative-eventing-backup/
+Troubleshooting Guide
+Common Issues and Solutions
+Issue 1: Events not appearing in logs
+
+# Check if the source is ready
+oc get apiserversource k8s-events-source -o yaml | grep -A 5 conditions:
+
+# Verify service account permissions
+oc describe clusterrolebinding k8s-ra-event-watcher
+
+# Check if the sink service is ready
+oc get ksvc event-display
+Issue 2: Broker not ready
+
+# Check broker status
+oc describe broker default
+
+# Verify eventing installation
+oc get pods -n knative-eventing
+
+# Check for any failed pods
+oc get pods -n knative-eventing | grep -v Running
+Issue 3: Triggers not working
+
+# Check trigger status
+oc describe trigger ping-trigger
+
+# Verify event types match
+oc get trigger ping-trigger -o yaml | grep -A 5 filter:
+
+# Check broker ingress
+oc get pods -n knative-eventing | grep broker
+Issue 4: Services not scaling
+
+# Check service configuration
+oc get ksvc event-display -o yaml | grep -A 5 annotations:
+
+# Verify Knative Serving is working
+oc get pods -n knative-serving
+
+# Check for resource constraints
+oc describe nodes | grep -A 10 "Allocated resources"
+Conclusion
+Congratulations! You have successfully completed Lab 4: Introduction to Knative Eventing. In this comprehensive lab, you have accomplished the following:
+
+What You Learned
+Knative Eventing Installation: You successfully installed and configured Knative Eventing on OpenShift, including all necessary components and dependencies.
+
+Event Sources Management: You created and managed multiple types of event sources:
+
+Kubernetes Events Source: Captured cluster events and converted them to CloudEvents
+PingSource: Generated scheduled events for testing and automation
+ContainerSource: Created custom event sources using container images
+Event Routing and Filtering: You implemented sophisticated event routing using:
+
+Brokers: Central event routing hubs for decoupled event distribution
+Triggers: Event filtering and routing to specific subscribers based on event attributes
+CloudEvents Integration: You worked with the CloudEvents specification, understanding how to:
+
+Create properly formatted CloudEvents
+Set event attributes for filtering
+Route events based on type and source
+Event Consumers: You deployed and configured event display services to receive and process events, demonstrating the complete event flow.
+
+Why This Matters
+Event-Driven Architecture Benefits:
+
+Scalability: Components can scale independently based on event load
+Decoupling: Services don't need direct knowledge of each other
+Resilience: System continues to function even if some components are unavailable
+Flexibility: Easy to add new event sources and consumers without modifying existing components
+Real-World Applications:
+
+Microservices Communication: Loose coupling between services
+IoT Data Processing: Handling sensor data and device events
+CI/CD Pipelines: Triggering builds and deployments based on code changes
+Monitoring and Alerting: Responding to system events and metrics
+Business Process Automation: Triggering workflows based on business events
+Next Steps
+To continue your journey with Knative Eventing:
+
+Explore Advanced Sources: Try integrating with external systems like Apache Kafka, GitHub webhooks, or cloud provider events
+Implement Event Transformations: Use Knative Eventing's transformation capabilities to modify events in transit
+Add Persistence: Implement event storage and replay capabilities
+Monitor and Observe: Set up monitoring and tracing for your event-driven applications
+Security: Implement authentication and authorization for event sources and consumers
+Certification Preparation
+This lab directly supports your preparation for the Red Hat Certified Specialist in Event-Driven Application Development exam by providing hands-on experience with:
+
+Event source configuration and management
+Event routing and filtering mechanisms
+CloudEvents specification implementation
+Troubleshooting event-driven applications
+OpenShift integration with Knative Eventing
+The skills you've developed in this lab form the foundation for building robust, scalable, event-driven applications in enterprise environments.
+
+Keep practicing these concepts and exploring more advanced Knative Eventing features to master event-driven architecture patterns!
+

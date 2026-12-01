@@ -1,0 +1,33 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudevents-generator
+  namespace: knative-eventing-lab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cloudevents-generator
+  template:
+    metadata:
+      labels:
+        app: cloudevents-generator
+    spec:
+      containers:
+      - name: generator
+        image: curlimages/curl:latest
+        command: ["/bin/sh"]
+        args:
+        - -c
+        - |
+          while true; do
+            curl -X POST http://event-display.knative-eventing-lab.svc.cluster.local \
+              -H "Content-Type: application/json" \
+              -H "Ce-Specversion: 1.0" \
+              -H "Ce-Type: com.example.custom.event" \
+              -H "Ce-Source: custom-generator" \
+              -H "Ce-Id: $(date +%s)" \
+              -H "Ce-Time: $(date -Iseconds)" \
+              -d '{"message": "Hello from custom CloudEvents generator", "timestamp": "'$(date)'"}' || true
+            sleep 30
+          done
