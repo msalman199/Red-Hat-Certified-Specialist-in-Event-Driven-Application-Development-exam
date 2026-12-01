@@ -1,0 +1,917 @@
+Lab 9: Building Event-Driven Applications with Spring Boot
+Objectives
+By the end of this lab, students will be able to:
+
+Understand the fundamentals of event-driven architecture and its benefits
+Create a Spring Boot application that produces and consumes events using Apache Kafka
+Implement event handlers and publishers using Spring Boot annotations
+Design explicit request DTOs for REST endpoints instead of relying on synthetic default values
+Test event flow between services running in a local Kafka environment
+Prerequisites
+Before starting this lab, students should have:
+
+Basic knowledge of Java programming and Spring Boot framework
+Understanding of microservices architecture concepts
+Familiarity with Docker and Docker Compose
+Basic command-line interface (CLI) experience
+Knowledge of REST APIs and JSON data format
+Required tools (install commands shown for a Linux-based environment; adjust package manager as needed for your OS):
+
+# Java 17 JDK
+sudo apt-get update
+sudo apt-get install -y openjdk-17-jdk
+
+# Maven
+sudo apt-get install -y maven
+
+# Docker and Docker Compose
+sudo apt-get install -y docker.io docker-compose
+
+# Verify installations
+java -version
+mvn -version
+docker --version
+docker-compose --version
+Lab Environment Setup
+This lab runs entirely on your local machine (or an isolated practice VM) using Docker Compose to host a single-node Kafka broker, and Maven to build and run the Spring Boot application. No cloud account or external service access is required.
+
+Task 1: Start a Local Kafka Broker
+Subtask 1.1: Create the project directory
+mkdir event-driven-app
+cd event-driven-app
+Subtask 1.2: Create the Docker Compose file for Kafka
+We will use Apache Kafka in KRaft mode (no separate Zookeeper container required), which is the standard configuration for recent Kafka versions.
+
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  kafka:
+    image: bitnami/kafka:3.6
+    container_name: kafka-broker
+    ports:
+      - "9092:9092"
+    environment:
+      - KAFKA_CFG_NODE_ID=0
+      - KAFKA_CFG_PROCESS_ROLES=controller,broker
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092
+      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=0@kafka:9093
+      - ALLOW_PLAINTEXT_LISTENER=yes
+    volumes:
+      - kafka_data:/bitnami/kafka
+
+volumes:
+  kafka_data:
+EOF
+Subtask 1.3: Start Kafka and verify it is running
+docker-compose up -d
+sleep 15
+docker ps --filter "name=kafka-broker"
+Deliverable: The docker ps output shows a container named kafka-broker with status Up. If the container is not listed, run docker-compose logs kafka to inspect startup errors before continuing.
+
+Subtask 1.4: Create the required Kafka topics
+docker exec kafka-broker kafka-topics.sh \
+  --create --topic order-events \
+  --bootstrap-server localhost:9092 \
+  --partitions 3 --replication-factor 1
+
+docker exec kafka-broker kafka-topics.sh \
+  --create --topic notification-events \
+  --bootstrap-server localhost:9092 \
+  --partitions 3 --replication-factor 1
+
+docker exec kafka-broker kafka-topics.sh \
+  --list --bootstrap-server localhost:9092
+Deliverable: The --list command output includes both order-events and notification-events.
+
+Task 2: Build the Spring Boot Event-Driven Application
+Subtask 2.1: Create the Maven project structure
+mkdir -p src/main/java/com/example/eventapp
+mkdir -p src/main/resources
+Subtask 2.2: Create the pom.xml file
+cat > pom.xml << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
+         http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.2.0</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.example</groupId>
+    <artifactId>event-driven-app</artifactId>
+    <version>1.0.0</version>
+    <packaging>jar</packaging>
+
+    <name>Event Driven Application</name>
+    <description>Spring Boot Event-Driven Application with Kafka</description>
+
+    <properties>
+        <java.version>17</java.version>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-json</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+EOF
+Subtask 2.3: Create the application configuration
+cat > src/main/resources/application.yml << 'EOF'
+server:
+  port: 8080
+
+spring:
+  application:
+    name: event-driven-app
+  kafka:
+    bootstrap-servers: localhost:9092
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+EOF
+Subtask 2.4: Create the OrderEvent model
+cat > src/main/java/com/example/eventapp/OrderEvent.java << 'EOF'
+package com.example.eventapp;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+
+import java.time.LocalDateTime;
+import java.util.Objects;
+
+public class OrderEvent {
+
+    @JsonProperty("orderId")
+    @NotBlank(message = "Order ID cannot be blank")
+    private String orderId;
+
+    @JsonProperty("customerId")
+    @NotBlank(message = "Customer ID cannot be blank")
+    private String customerId;
+
+    @JsonProperty("productName")
+    @NotBlank(message = "Product name cannot be blank")
+    private String productName;
+
+    @JsonProperty("quantity")
+    @NotNull(message = "Quantity cannot be null")
+    @Positive(message = "Quantity must be positive")
+    private Integer quantity;
+
+    @JsonProperty("price")
+    @NotNull(message = "Price cannot be null")
+    @Positive(message = "Price must be positive")
+    private Double price;
+
+    @JsonProperty("status")
+    @NotBlank(message = "Status cannot be blank")
+    private String status;
+
+    @JsonProperty("timestamp")
+    private LocalDateTime timestamp;
+
+    public OrderEvent() {
+        this.timestamp = LocalDateTime.now();
+    }
+
+    public OrderEvent(String orderId, String customerId, String productName,
+                     Integer quantity, Double price, String status) {
+        this.orderId = orderId;
+        this.customerId = customerId;
+        this.productName = productName;
+        this.quantity = quantity;
+        this.price = price;
+        this.status = status;
+        this.timestamp = LocalDateTime.now();
+    }
+
+    public String getOrderId() { return orderId; }
+    public void setOrderId(String orderId) { this.orderId = orderId; }
+
+    public String getCustomerId() { return customerId; }
+    public void setCustomerId(String customerId) { this.customerId = customerId; }
+
+    public String getProductName() { return productName; }
+    public void setProductName(String productName) { this.productName = productName; }
+
+    public Integer getQuantity() { return quantity; }
+    public void setQuantity(Integer quantity) { this.quantity = quantity; }
+
+    public Double getPrice() { return price; }
+    public void setPrice(Double price) { this.price = price; }
+
+    public String getStatus() { return status; }
+    public void setStatus(String status) { this.status = status; }
+
+    public LocalDateTime getTimestamp() { return timestamp; }
+    public void setTimestamp(LocalDateTime timestamp) { this.timestamp = timestamp; }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        OrderEvent that = (OrderEvent) o;
+        return Objects.equals(orderId, that.orderId);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(orderId);
+    }
+
+    @Override
+    public String toString() {
+        return "OrderEvent{" +
+                "orderId='" + orderId + '\'' +
+                ", customerId='" + customerId + '\'' +
+                ", productName='" + productName + '\'' +
+                ", quantity=" + quantity +
+                ", price=" + price +
+                ", status='" + status + '\'' +
+                ", timestamp=" + timestamp +
+                '}';
+    }
+}
+EOF
+Subtask 2.5: Create the NotificationEvent model
+cat > src/main/java/com/example/eventapp/NotificationEvent.java << 'EOF'
+package com.example.eventapp;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import jakarta.validation.constraints.NotBlank;
+
+import java.time.LocalDateTime;
+import java.util.Objects;
+
+public class NotificationEvent {
+
+    @JsonProperty("notificationId")
+    private String notificationId;
+
+    @JsonProperty("orderId")
+    @NotBlank(message = "Order ID cannot be blank")
+    private String orderId;
+
+    @JsonProperty("customerId")
+    @NotBlank(message = "Customer ID cannot be blank")
+    private String customerId;
+
+    @JsonProperty("message")
+    @NotBlank(message = "Message cannot be blank")
+    private String message;
+
+    @JsonProperty("type")
+    @NotBlank(message = "Type cannot be blank")
+    private String type;
+
+    @JsonProperty("timestamp")
+    private LocalDateTime timestamp;
+
+    public NotificationEvent() {
+        this.timestamp = LocalDateTime.now();
+        this.notificationId = "NOTIF-" + System.currentTimeMillis();
+    }
+
+    public NotificationEvent(String orderId, String customerId, String message, String type) {
+        this.notificationId = "NOTIF-" + System.currentTimeMillis();
+        this.orderId = orderId;
+        this.customerId = customerId;
+        this.message = message;
+        this.type = type;
+        this.timestamp = LocalDateTime.now();
+    }
+
+    public String getNotificationId() { return notificationId; }
+    public void setNotificationId(String notificationId) { this.notificationId = notificationId; }
+
+    public String getOrderId() { return orderId; }
+    public void setOrderId(String orderId) { this.orderId = orderId; }
+
+    public String getCustomerId() { return customerId; }
+    public void setCustomerId(String customerId) { this.customerId = customerId; }
+
+    public String getMessage() { return message; }
+    public void setMessage(String message) { this.message = message; }
+
+    public String getType() { return type; }
+    public void setType(String type) { this.type = type; }
+
+    public LocalDateTime getTimestamp() { return timestamp; }
+    public void setTimestamp(LocalDateTime timestamp) { this.timestamp = timestamp; }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        NotificationEvent that = (NotificationEvent) o;
+        return Objects.equals(notificationId, that.notificationId);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(notificationId);
+    }
+
+    @Override
+    public String toString() {
+        return "NotificationEvent{" +
+                "notificationId='" + notificationId + '\'' +
+                ", orderId='" + orderId + '\'' +
+                ", customerId='" + customerId + '\'' +
+                ", message='" + message + '\'' +
+                ", type='" + type + '\'' +
+                ", timestamp=" + timestamp +
+                '}';
+    }
+}
+EOF
+Subtask 2.6: Create the OrderStatusUpdateRequest DTO
+To keep the API explicit and predictable, status updates use a dedicated request DTO instead of a generic map with default fallback values. This ensures the client must supply real data, and the API contract is unambiguous.
+
+cat > src/main/java/com/example/eventapp/OrderStatusUpdateRequest.java << 'EOF'
+package com.example.eventapp;
+
+import com.fasterxml.jackson.annotation.JsonProperty;
+import jakarta.validation.constraints.NotBlank;
+
+public class OrderStatusUpdateRequest {
+
+    @JsonProperty("orderId")
+    @NotBlank(message = "Order ID cannot be blank")
+    private String orderId;
+
+    @JsonProperty("status")
+    @NotBlank(message = "Status cannot be blank")
+    private String status;
+
+    @JsonProperty("customerId")
+    @NotBlank(message = "Customer ID cannot be blank")
+    private String customerId;
+
+    public OrderStatusUpdateRequest() {
+    }
+
+    public OrderStatusUpdateRequest(String orderId, String status, String customerId) {
+        this.orderId = orderId;
+        this.status = status;
+        this.customerId = customerId;
+    }
+
+    public String getOrderId() { return orderId; }
+    public void setOrderId(String orderId) { this.orderId = orderId; }
+
+    public String getStatus() { return status; }
+    public void setStatus(String status) { this.status = status; }
+
+    public String getCustomerId() { return customerId; }
+    public void setCustomerId(String customerId) { this.customerId = customerId; }
+}
+EOF
+Subtask 2.7: Create the Event Producer Service
+cat > src/main/java/com/example/eventapp/EventProducerService.java << 'EOF'
+package com.example.eventapp;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.SendResult;
+import org.springframework.stereotype.Service;
+
+import java.util.concurrent.CompletableFuture;
+
+@Service
+public class EventProducerService {
+
+    private static final Logger logger = LoggerFactory.getLogger(EventProducerService.class);
+
+    private static final String ORDER_TOPIC = "order-events";
+    private static final String NOTIFICATION_TOPIC = "notification-events";
+
+    @Autowired
+    private KafkaTemplate<String, Object> kafkaTemplate;
+
+    public void publishOrderEvent(OrderEvent orderEvent) {
+        try {
+            logger.info("Publishing order event: {}", orderEvent);
+
+            CompletableFuture<SendResult<String, Object>> future =
+                kafkaTemplate.send(ORDER_TOPIC, orderEvent.getOrderId(), orderEvent);
+
+            future.whenComplete((result, exception) -> {
+                if (exception == null) {
+                    logger.info("Successfully published order event with key: {} to topic: {} at offset: {}",
+                            orderEvent.getOrderId(), ORDER_TOPIC, result.getRecordMetadata().offset());
+                } else {
+                    logger.error("Failed to publish order event with key: {} to topic: {}",
+                            orderEvent.getOrderId(), ORDER_TOPIC, exception);
+                }
+            });
+
+        } catch (Exception e) {
+            logger.error("Error publishing order event: {}", orderEvent, e);
+            throw new RuntimeException("Failed to publish order event", e);
+        }
+    }
+
+    public void publishNotificationEvent(NotificationEvent notificationEvent) {
+        try {
+            logger.info("Publishing notification event: {}", notificationEvent);
+
+            CompletableFuture<SendResult<String, Object>> future =
+                kafkaTemplate.send(NOTIFICATION_TOPIC, notificationEvent.getNotificationId(), notificationEvent);
+
+            future.whenComplete((result, exception) -> {
+                if (exception == null) {
+                    logger.info("Successfully published notification event with key: {} to topic: {} at offset: {}",
+                            notificationEvent.getNotificationId(), NOTIFICATION_TOPIC, result.getRecordMetadata().offset());
+                } else {
+                    logger.error("Failed to publish notification event with key: {} to topic: {}",
+                            notificationEvent.getNotificationId(), NOTIFICATION_TOPIC, exception);
+                }
+            });
+
+        } catch (Exception e) {
+            logger.error("Error publishing notification event: {}", notificationEvent, e);
+            throw new RuntimeException("Failed to publish notification event", e);
+        }
+    }
+}
+EOF
+Subtask 2.8: Create the Event Consumer Service
+cat > src/main/java/com/example/eventapp/EventConsumerService.java << 'EOF'
+package com.example.eventapp;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.support.Acknowledgment;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.messaging.handler.annotation.Payload;
+import org.springframework.stereotype.Service;
+
+@Service
+public class EventConsumerService {
+
+    private static final Logger logger = LoggerFactory.getLogger(EventConsumerService.class);
+
+    @Autowired
+    private EventProducerService eventProducerService;
+
+    @KafkaListener(topics = "order-events", groupId = "order-processing-group")
+    public void consumeOrderEvent(
+            @Payload OrderEvent orderEvent,
+            @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
+            @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+            @Header(KafkaHeaders.OFFSET) long offset,
+            Acknowledgment acknowledgment) {
+
+        try {
+            logger.info("Received order event from topic: {}, partition: {}, offset: {}, event: {}",
+                    topic, partition, offset, orderEvent);
+
+            processOrderEvent(orderEvent);
+
+            acknowledgment.acknowledge();
+            logger.info("Successfully processed and acknowledged order event: {}", orderEvent.getOrderId());
+
+        } catch (Exception e) {
+            logger.error("Error processing order event: {}", orderEvent, e);
+            throw new RuntimeException("Failed to process order event", e);
+        }
+    }
+
+    @KafkaListener(topics = "notification-events", groupId = "notification-processing-group")
+    public void consumeNotificationEvent(
+            @Payload NotificationEvent notificationEvent,
+            @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
+            @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+            @Header(KafkaHeaders.OFFSET) long offset,
+            Acknowledgment acknowledgment) {
+
+        try {
+            logger.info("Received notification event from topic: {}, partition: {}, offset: {}, event: {}",
+                    topic, partition, offset, notificationEvent);
+
+            processNotificationEvent(notificationEvent);
+
+            acknowledgment.acknowledge();
+            logger.info("Successfully processed and acknowledged notification event: {}",
+                    notificationEvent.getNotificationId());
+
+        } catch (Exception e) {
+            logger.error("Error processing notification event: {}", notificationEvent, e);
+            throw new RuntimeException("Failed to process notification event", e);
+        }
+    }
+
+    private void processOrderEvent(OrderEvent orderEvent) {
+        logger.info("Processing order: {} for customer: {}",
+                orderEvent.getOrderId(), orderEvent.getCustomerId());
+
+        String message;
+        String notificationType;
+
+        switch (orderEvent.getStatus().toLowerCase()) {
+            case "created":
+                message = "Your order " + orderEvent.getOrderId() + " has been created successfully.";
+                notificationType = "ORDER_CREATED";
+                break;
+            case "processing":
+                message = "Your order " + orderEvent.getOrderId() + " is being processed.";
+                notificationType = "ORDER_PROCESSING";
+                break;
+            case "shipped":
+                message = "Your order " + orderEvent.getOrderId() + " has been shipped.";
+                notificationType = "ORDER_SHIPPED";
+                break;
+            case "delivered":
+                message = "Your order " + orderEvent.getOrderId() + " has been delivered.";
+                notificationType = "ORDER_DELIVERED";
+                break;
+            default:
+                message = "Order " + orderEvent.getOrderId() + " status updated to: " + orderEvent.getStatus();
+                notificationType = "ORDER_STATUS_UPDATE";
+        }
+
+        NotificationEvent notification = new NotificationEvent(
+                orderEvent.getOrderId(),
+                orderEvent.getCustomerId(),
+                message,
+                notificationType
+        );
+
+        eventProducerService.publishNotificationEvent(notification);
+
+        logger.info("Order processing completed for: {}", orderEvent.getOrderId());
+    }
+
+    private void processNotificationEvent(NotificationEvent notificationEvent) {
+        logger.info("Processing notification: {} for customer: {}",
+                notificationEvent.getNotificationId(), notificationEvent.getCustomerId());
+
+        logger.info("Notification sent - Type: {}, Message: {}",
+                notificationEvent.getType(), notificationEvent.getMessage());
+
+        logger.info("Notification processing completed for: {}", notificationEvent.getNotificationId());
+    }
+}
+EOF
+Subtask 2.9: Create the REST Controller
+cat > src/main/java/com/example/eventapp/EventController.java << 'EOF'
+package com.example.eventapp;
+
+import jakarta.validation.Valid;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/events")
+@CrossOrigin(origins = "*")
+public class EventController {
+
+    private static final Logger logger = LoggerFactory.getLogger(EventController.class);
+
+    @Autowired
+    private EventProducerService eventProducerService;
+
+    @GetMapping("/health")
+    public ResponseEntity<Map<String, String>> health() {
+        Map<String, String> response = new HashMap<>();
+        response.put("status", "UP");
+        response.put("service", "Event-Driven Application");
+        response.put("timestamp", java.time.LocalDateTime.now().toString());
+        return ResponseEntity.ok(response);
+    }
+
+    @PostMapping("/orders")
+    public ResponseEntity<Map<String, Object>> createOrder(@Valid @RequestBody OrderEvent orderEvent) {
+        try {
+            if (orderEvent.getOrderId() == null || orderEvent.getOrderId().isEmpty()) {
+                orderEvent.setOrderId("ORDER-" + UUID.randomUUID().toString().substring(0, 8));
+            }
+
+            if (orderEvent.getStatus() == null || orderEvent.getStatus().isEmpty()) {
+                orderEvent.setStatus("CREATED");
+            }
+
+            logger.info("Received request to create order: {}", orderEvent);
+
+            eventProducerService.publishOrderEvent(orderEvent);
+
+            Map<String, Object> response = new HashMap<>();
+            response.put("message", "Order event published successfully");
+            response.put("orderId", orderEvent.getOrderId());
+            response.put("status", "PUBLISHED");
+            response.put("timestamp", java.time.LocalDateTime.now());
+
+            return ResponseEntity.status(HttpStatus.CREATED).body(response);
+
+        } catch (Exception e) {
+            logger.error("Error creating order event", e);
+
+            Map<String, Object> errorResponse = new HashMap<>();
+            errorResponse.put("error", "Failed to publish order event");
+            errorResponse.put("message", e.getMessage());
+            errorResponse.put("timestamp", java.time.LocalDateTime.now());
+
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(errorResponse);
+        }
+    }
+
+    /**
+     * Update order status. Requires an explicit orderId, status, and customerId
+     * in the request body via OrderStatusUpdateRequest. No synthetic defaults
+     * are generated for missing fields; validation rejects incomplete requests.
+     */
+    @PutMapping("/orders/status")
+    public ResponseEntity<Map<String, Object>> updateOrderStatus(
+            @Valid @RequestBody OrderStatusUpdateRequest statusUpdate) {
+
+        try {
+            logger.info("Received request to update order {} status to: {}",
+                    statusUpdate.getOrderId(), statusUpdate.getStatus());
+
+            OrderEvent orderEvent = new OrderEvent();
+            orderEvent.setOrderId(statusUpdate.getOrderId());
+            orderEvent.setCustomerId(statusUpdate.getCustomerId());
+            orderEvent.setProductName("N/A");
+            orderEvent.setQuantity(1);
+            orderEvent.setPrice(0.0);
+            orderEvent.setStatus(statusUpdate.getStatus());
+
+            eventProducerService.publishOrderEvent(orderEvent);
+
+            Map<String, Object> response = new HashMap<>();
+            response.put("message", "Order status updated successfully");
+            response.put("orderId", statusUpdate.getOrderId());
+            response.put("newStatus", statusUpdate.getStatus());
+            response.put("timestamp", java.time.LocalDateTime.now());
+
+            return ResponseEntity.ok(response);
+
+        } catch (Exception e) {
+            logger.error("Error updating order status", e);
+
+            Map<String, Object> errorResponse = new HashMap<>();
+            errorResponse.put("error", "Failed to update order status");
+            errorResponse.put("message", e.getMessage());
+            errorResponse.put("timestamp", java.time.LocalDateTime.now());
+
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(errorResponse);
+        }
+    }
+
+    @PostMapping("/notifications")
+    public ResponseEntity<Map<String, Object>> sendNotification(@Valid @RequestBody NotificationEvent notificationEvent) {
+        try {
+            logger.info("Received request to send notification: {}", notificationEvent);
+
+            eventProducerService.publishNotificationEvent(notificationEvent);
+
+            Map<String, Object> response = new HashMap<>();
+            response.put("message", "Notification event published successfully");
+            response.put("notificationId", notificationEvent.getNotificationId());
+            response.put("status", "PUBLISHED");
+            response.put("timestamp", java.time.LocalDateTime.now());
+
+            return ResponseEntity.status(HttpStatus.CREATED).body(response);
+
+        } catch (Exception e) {
+            logger.error("Error sending notification event", e);
+
+            Map<String, Object> errorResponse = new HashMap<>();
+            errorResponse.put("error", "Failed to publish notification event");
+            errorResponse.put("message", e.getMessage());
+            errorResponse.put("timestamp", java.time.LocalDateTime.now());
+
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(errorResponse);
+        }
+    }
+}
+EOF
+Subtask 2.10: Create the Kafka Configuration
+cat > src/main/java/com/example/eventapp/KafkaConfig.java << 'EOF'
+package com.example.eventapp;
+
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.kafka.annotation.EnableKafka;
+import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.core.*;
+import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.support.serializer.JsonDeserializer;
+import org.springframework.kafka.support.serializer.JsonSerializer;
+
+import java.util.HashMap;
+import java.util.Map;
+
+@Configuration
+@EnableKafka
+public class KafkaConfig {
+
+    @Value("${spring.kafka.bootstrap-servers:localhost:9092}")
+    private String bootstrapServers;
+
+    @Bean
+    public ProducerFactory<String, Object> producerFactory() {
+        Map<String, Object> configProps = new HashMap<>();
+        configProps.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        configProps.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
+        configProps.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, JsonSerializer.class);
+
+        configProps.put(ProducerConfig.ACKS_CONFIG, "all");
+        configProps.put(ProducerConfig.RETRIES_CONFIG, 3);
+        configProps.put(ProducerConfig.BATCH_SIZE_CONFIG, 16384);
+        configProps.put(ProducerConfig.LINGER_MS_CONFIG, 1);
+        configProps.put(ProducerConfig.BUFFER_MEMORY_CONFIG, 33554432);
+
+        return new DefaultKafkaProducerFactory<>(configProps);
+    }
+
+    @Bean
+    public KafkaTemplate<String, Object> kafkaTemplate() {
+        return new KafkaTemplate<>(producerFactory());
+    }
+
+    @Bean
+    public ConsumerFactory<String, Object> consumerFactory() {
+        Map<String, Object> configProps = new HashMap<>();
+        configProps.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
+        configProps.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
+        configProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, JsonDeserializer.class);
+
+        configProps.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
+        configProps.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        configProps.put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, 30000);
+        configProps.put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, 10000);
+
+        configProps.put(JsonDeserializer.TRUSTED_PACKAGES, "com.example.eventapp");
+        configProps.put(JsonDeserializer.USE_TYPE_INFO_HEADERS, false);
+        configProps.put(JsonDeserializer.VALUE_DEFAULT_TYPE, "com.example.eventapp.OrderEvent");
+
+        return new DefaultKafkaConsumerFactory<>(configProps);
+    }
+
+    @Bean
+    public ConcurrentKafkaListenerContainerFactory<String, Object> kafkaListenerContainerFactory() {
+        ConcurrentKafkaListenerContainerFactory<String, Object> factory =
+            new ConcurrentKafkaListenerContainerFactory<>();
+        factory.setConsumerFactory(consumerFactory());
+
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+
+        factory.setConcurrency(3);
+
+        return factory;
+    }
+}
+EOF
+Subtask 2.11: Create the Spring Boot Application entry point
+cat > src/main/java/com/example/eventapp/EventDrivenAppApplication.java << 'EOF'
+package com.example.eventapp;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class EventDrivenAppApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(EventDrivenAppApplication.class, args);
+    }
+}
+EOF
+Deliverable: All files listed above exist under src/main/java/com/example/eventapp/ and src/main/resources/. Run mvn compile from the project root; the build must finish with BUILD SUCCESS and no compilation errors.
+
+Task 3: Run the Application and Verify Event Flow
+Subtask 3.1: Build and start the application
+mvn clean package -DskipTests
+java -jar target/event-driven-app-1.0.0.jar
+Leave this process running in its own terminal. Wait until the log shows Started EventDrivenAppApplication before continuing.
+
+Subtask 3.2: Verify the health endpoint
+In a separate terminal:
+
+curl -s http://localhost:8080/api/events/health
+Deliverable: A JSON response similar to:
+
+{"status":"UP","service":"Event-Driven Application","timestamp":"2024-01-15T10:30:00.123"}
+Subtask 3.3: Publish an order event
+curl -s -X POST http://localhost:8080/api/events/orders \
+  -H "Content-Type: application/json" \
+  -d '{
+    "orderId": "ORDER-1001",
+    "customerId": "CUST-500",
+    "productName": "Wireless Mouse",
+    "quantity": 2,
+    "price": 25.99,
+    "status": "created"
+  }'
+Deliverable: An HTTP 201 response containing "status":"PUBLISHED" and "orderId":"ORDER-1001". In the application log window, you should see log lines from EventConsumerService showing the order was received and a corresponding NotificationEvent was published, followed by a log line showing the notification was consumed and processed.
+
+Subtask 3.4: Update order status using the explicit DTO endpoint
+curl -s -X PUT http://localhost:8080/api/events/orders/status \
+  -H "Content-Type: application/json" \
+  -d '{
+    "orderId": "ORDER-1001",
+    "status": "shipped",
+    "customerId": "CUST-500"
+  }'
+Deliverable: An HTTP 200 response with "newStatus":"shipped". Then test validation by omitting a required field:
+
+curl -s -o /dev/null -w "%{http_code}\n" -X PUT http://localhost:8080/api/events/orders/status \
+  -H "Content-Type: application/json" \
+  -d '{"status": "shipped"}'
+This request must return HTTP status 400, because orderId and customerId are missing and @Valid enforces the @NotBlank constraints on OrderStatusUpdateRequest.
+
+Subtask 3.5: Inspect the raw events on the Kafka topic
+docker exec kafka-broker kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 \
+  --topic order-events \
+  --from-beginning \
+  --max-messages 2 \
+  --timeout-ms 10000
+Deliverable: The console output shows the JSON payload of the OrderEvent messages published in the previous steps, confirming the events were actually persisted to the Kafka topic and not just logged locally.
+
+Expected Outcomes
+A running Spring Boot application that publishes and consumes Kafka events for orders and notifications
+Confirmed end-to-end event flow: REST request creates an order event, the consumer processes it and emits a notification event, which is itself consumed and logged
+A validated REST API where the status update endpoint rejects incomplete requests instead of silently substituting synthetic data
+Troubleshooting
+Symptom: The Spring Boot application logs repeated NoBrokersAvailableException or connection timeouts to localhost:9092. Diagnostic hint: Confirm the Kafka container is fully started with docker ps and docker-compose logs kafka; Kafka in KRaft mode can take 10-20 seconds after container start before it accepts connections.
+Symptom: The updateOrderStatus request returns HTTP 400 even though you supplied all three fields. Diagnostic hint: Check that the JSON keys exactly match orderId, status, and customerId (case-sensitive) and that Content-Type: application/json is set on the request.
+Conclusion
+In this lab, you built a Spring Boot application that implements event-driven architecture using Apache Kafka, covering both event production and consumption within a single service. You defined strongly-typed event models with Bean Validation constraints, configured Kafka producer and consumer factories with manual acknowledgment, and implemented a listener that reacts to one event type by publishing a second, related event type. You also replaced an ambiguous API design that relied on default-filled synthetic values with an explicit request DTO, reinforcing why well-defined contracts matter for predictable, testable event-driven systems. From here, students can extend this foundation by exploring Kafka consumer groups and partitioning strategies in more depth, adding dead-letter topic handling for failed message processing, and consulting the official Spring for Apache Kafka reference documentation for advanced configuration options such as retry templates and error handlers.
