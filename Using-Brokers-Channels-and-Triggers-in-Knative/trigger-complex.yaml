@@ -1,0 +1,17 @@
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: complex-trigger
+  namespace: knative-lab5
+spec:
+  broker: event-broker
+  filter:
+    attributes:
+      type: order.created
+      source: order-service
+      priority: high
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: order-processor

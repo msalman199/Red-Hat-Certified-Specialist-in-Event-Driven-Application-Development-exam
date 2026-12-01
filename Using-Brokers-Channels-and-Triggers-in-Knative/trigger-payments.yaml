@@ -1,0 +1,16 @@
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: payment-trigger
+  namespace: knative-lab5
+spec:
+  broker: event-broker
+  filter:
+    attributes:
+      type: payment.processed
+      source: payment-service
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: event-display

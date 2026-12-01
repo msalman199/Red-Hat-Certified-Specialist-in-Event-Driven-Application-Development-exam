@@ -1,0 +1,542 @@
+Lab 5: Using Brokers, Channels, and Triggers in Knative
+Objectives
+By the end of this lab, you will be able to:
+
+Understand the core concepts of Knative Eventing architecture
+Set up and configure Brokers in Knative Eventing
+Create and manage Channels for event routing
+Configure Triggers to route events to specific sinks
+Implement event-driven applications using Knative Eventing components
+Troubleshoot common issues with event routing and delivery
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with YAML configuration files
+Knowledge of containerization and Docker concepts
+Understanding of event-driven architecture principles
+Basic command-line interface (CLI) skills
+Completion of previous Knative labs or equivalent experience
+Required Knowledge Areas
+Kubernetes Fundamentals: Understanding of namespaces, resources, and kubectl commands
+Event-Driven Architecture: Basic concepts of publishers, subscribers, and message routing
+YAML Syntax: Ability to read and modify YAML configuration files
+Linux Command Line: Basic navigation and file manipulation skills
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides Linux-based cloud machines with all necessary tools pre-installed. Simply click Start Lab to begin - no need to build your own VM or install additional software.
+
+Pre-installed Tools
+Your lab environment includes:
+
+Kubernetes cluster with Knative Serving and Eventing installed
+kubectl CLI tool configured
+curl and other networking utilities
+Text editors (nano, vim)
+All necessary Knative components and CRDs
+Task 1: Understanding Knative Eventing Components
+Subtask 1.1: Verify Knative Eventing Installation
+First, let's verify that Knative Eventing is properly installed and running in your cluster.
+
+Check Knative Eventing namespace and pods:
+kubectl get namespaces | grep knative
+Verify Eventing components are running:
+kubectl get pods -n knative-eventing
+Check available Custom Resource Definitions (CRDs):
+kubectl get crd | grep eventing
+Expected output should show CRDs like:
+
+brokers.eventing.knative.dev
+channels.messaging.knative.dev
+triggers.eventing.knative.dev
+Subtask 1.2: Create a Working Namespace
+Create a dedicated namespace for this lab to keep resources organized.
+
+Create the lab namespace:
+kubectl create namespace knative-lab5
+Set the namespace as default for this session:
+kubectl config set-context --current --namespace=knative-lab5
+Verify the namespace creation:
+kubectl get namespace knative-lab5
+Task 2: Setting up Brokers and Channels
+Subtask 2.1: Create a Knative Broker
+A Broker acts as an event mesh that receives events and routes them to subscribers based on triggers.
+
+Create a Broker configuration file:
+cat > broker.yaml << EOF
+apiVersion: eventing.knative.dev/v1
+kind: Broker
+metadata:
+  name: event-broker
+  namespace: knative-lab5
+spec:
+  config:
+    apiVersion: v1
+    kind: ConfigMap
+    name: config-br-default-channel
+    namespace: knative-eventing
+EOF
+Apply the Broker configuration:
+kubectl apply -f broker.yaml
+Verify the Broker is ready:
+kubectl get broker event-broker
+Wait until the READY column shows True.
+
+Get detailed information about the Broker:
+kubectl describe broker event-broker
+Subtask 2.2: Create an InMemoryChannel
+A Channel provides event persistence and delivery guarantees. We'll create an InMemoryChannel for this lab.
+
+Create a Channel configuration file:
+cat > channel.yaml << EOF
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: event-channel
+  namespace: knative-lab5
+spec:
+  subscribers:
+  - replyURI: http://event-display.knative-lab5.svc.cluster.local
+EOF
+Apply the Channel configuration:
+kubectl apply -f channel.yaml
+Verify the Channel is ready:
+kubectl get inmemorychannel event-channel
+Check Channel details:
+kubectl describe inmemorychannel event-channel
+Subtask 2.3: Create Event Display Service
+Create a simple service to display received events for testing purposes.
+
+Create an event display service:
+cat > event-display.yaml << EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-display
+  namespace: knative-lab5
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: event-display
+  template:
+    metadata:
+      labels:
+        app: event-display
+    spec:
+      containers:
+      - name: event-display
+        image: gcr.io/knative-releases/knative.dev/eventing/cmd/event_display
+        ports:
+        - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: event-display
+  namespace: knative-lab5
+spec:
+  selector:
+    app: event-display
+  ports:
+  - port: 80
+    targetPort: 8080
+  type: ClusterIP
+EOF
+Deploy the event display service:
+kubectl apply -f event-display.yaml
+Verify the deployment:
+kubectl get deployment event-display
+kubectl get service event-display
+Task 3: Creating and Configuring Triggers
+Subtask 3.1: Create Basic Triggers
+Triggers define the routing logic for events from Brokers to specific sinks based on event attributes.
+
+Create a trigger for order events:
+cat > trigger-orders.yaml << EOF
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-trigger
+  namespace: knative-lab5
+spec:
+  broker: event-broker
+  filter:
+    attributes:
+      type: order.created
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: event-display
+EOF
+Create a trigger for payment events:
+cat > trigger-payments.yaml << EOF
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: payment-trigger
+  namespace: knative-lab5
+spec:
+  broker: event-broker
+  filter:
+    attributes:
+      type: payment.processed
+      source: payment-service
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: event-display
+EOF
+Apply both triggers:
+kubectl apply -f trigger-orders.yaml
+kubectl apply -f trigger-payments.yaml
+Verify triggers are ready:
+kubectl get triggers
+Subtask 3.2: Create Additional Event Sinks
+Create specialized services to handle different types of events.
+
+Create an order processing service:
+cat > order-processor.yaml << EOF
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-processor
+  namespace: knative-lab5
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: order-processor
+  template:
+    metadata:
+      labels:
+        app: order-processor
+    spec:
+      containers:
+      - name: order-processor
+        image: gcr.io/knative-releases/knative.dev/eventing/cmd/event_display
+        env:
+        - name: SERVICE_NAME
+          value: "Order Processor"
+        ports:
+        - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-processor
+  namespace: knative-lab5
+spec:
+  selector:
+    app: order-processor
+  ports:
+  - port: 80
+    targetPort: 8080
+  type: ClusterIP
+EOF
+Deploy the order processor:
+kubectl apply -f order-processor.yaml
+Create a trigger specifically for the order processor:
+cat > trigger-order-processor.yaml << EOF
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-processor-trigger
+  namespace: knative-lab5
+spec:
+  broker: event-broker
+  filter:
+    attributes:
+      type: order.created
+      priority: high
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: order-processor
+EOF
+Apply the specialized trigger:
+kubectl apply -f trigger-order-processor.yaml
+Task 4: Testing Event Routing
+Subtask 4.1: Create Event Sources
+Create simple event sources to test our Broker and Trigger configuration.
+
+Create a curl pod for sending events:
+cat > curl-pod.yaml << EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: curl-pod
+  namespace: knative-lab5
+spec:
+  containers:
+  - name: curl
+    image: curlimages/curl:latest
+    command: ["sleep", "3600"]
+EOF
+Deploy the curl pod:
+kubectl apply -f curl-pod.yaml
+Wait for the pod to be ready:
+kubectl wait --for=condition=Ready pod/curl-pod --timeout=60s
+Subtask 4.2: Send Test Events
+Get the Broker URL:
+BROKER_URL=$(kubectl get broker event-broker -o jsonpath='{.status.address.url}')
+echo "Broker URL: $BROKER_URL"
+Send an order creation event:
+kubectl exec -it curl-pod -- curl -v "$BROKER_URL" \
+  -X POST \
+  -H "Ce-Id: order-001" \
+  -H "Ce-Specversion: 1.0" \
+  -H "Ce-Type: order.created" \
+  -H "Ce-Source: order-service" \
+  -H "Content-Type: application/json" \
+  -d '{"orderId": "12345", "customerId": "cust-001", "amount": 99.99}'
+Send a payment processed event:
+kubectl exec -it curl-pod -- curl -v "$BROKER_URL" \
+  -X POST \
+  -H "Ce-Id: payment-001" \
+  -H "Ce-Specversion: 1.0" \
+  -H "Ce-Type: payment.processed" \
+  -H "Ce-Source: payment-service" \
+  -H "Content-Type: application/json" \
+  -d '{"paymentId": "pay-001", "orderId": "12345", "status": "completed"}'
+Send a high-priority order event:
+kubectl exec -it curl-pod -- curl -v "$BROKER_URL" \
+  -X POST \
+  -H "Ce-Id: order-002" \
+  -H "Ce-Specversion: 1.0" \
+  -H "Ce-Type: order.created" \
+  -H "Ce-Source: order-service" \
+  -H "Ce-Priority: high" \
+  -H "Content-Type: application/json" \
+  -d '{"orderId": "67890", "customerId": "cust-002", "amount": 299.99, "priority": "high"}'
+Subtask 4.3: Verify Event Delivery
+Check event display logs:
+kubectl logs -l app=event-display --tail=50
+Check order processor logs:
+kubectl logs -l app=order-processor --tail=50
+Monitor trigger status:
+kubectl get triggers -o wide
+Task 5: Advanced Trigger Configuration
+Subtask 5.1: Create Triggers with Complex Filters
+Create more sophisticated triggers that demonstrate advanced filtering capabilities.
+
+Create a trigger with multiple filter attributes:
+cat > trigger-complex.yaml << EOF
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: complex-trigger
+  namespace: knative-lab5
+spec:
+  broker: event-broker
+  filter:
+    attributes:
+      type: order.created
+      source: order-service
+      priority: high
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: order-processor
+EOF
+Create a catch-all trigger for unmatched events:
+cat > trigger-catchall.yaml << EOF
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: catchall-trigger
+  namespace: knative-lab5
+spec:
+  broker: event-broker
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: event-display
+EOF
+Apply the advanced triggers:
+kubectl apply -f trigger-complex.yaml
+kubectl apply -f trigger-catchall.yaml
+Subtask 5.2: Test Advanced Routing
+Send various test events to verify routing:
+# Event that matches complex trigger
+kubectl exec -it curl-pod -- curl -v "$BROKER_URL" \
+  -X POST \
+  -H "Ce-Id: order-003" \
+  -H "Ce-Specversion: 1.0" \
+  -H "Ce-Type: order.created" \
+  -H "Ce-Source: order-service" \
+  -H "Ce-Priority: high" \
+  -H "Content-Type: application/json" \
+  -d '{"orderId": "11111", "priority": "high"}'
+
+# Event that doesn't match any specific trigger
+kubectl exec -it curl-pod -- curl -v "$BROKER_URL" \
+  -X POST \
+  -H "Ce-Id: misc-001" \
+  -H "Ce-Specversion: 1.0" \
+  -H "Ce-Type: misc.event" \
+  -H "Ce-Source: misc-service" \
+  -H "Content-Type: application/json" \
+  -d '{"message": "This is a miscellaneous event"}'
+Verify event routing in logs:
+echo "=== Event Display Logs ==="
+kubectl logs -l app=event-display --tail=20
+
+echo "=== Order Processor Logs ==="
+kubectl logs -l app=order-processor --tail=20
+Task 6: Channel-Based Event Routing
+Subtask 6.1: Create Direct Channel Subscriptions
+Demonstrate direct channel usage alongside brokers.
+
+Create a subscription to the InMemoryChannel:
+cat > subscription.yaml << EOF
+apiVersion: messaging.knative.dev/v1
+kind: Subscription
+metadata:
+  name: channel-subscription
+  namespace: knative-lab5
+spec:
+  channel:
+    apiVersion: messaging.knative.dev/v1
+    kind: InMemoryChannel
+    name: event-channel
+  subscriber:
+    ref:
+      apiVersion: v1
+      kind: Service
+      name: event-display
+EOF
+Apply the subscription:
+kubectl apply -f subscription.yaml
+Get the channel URL for direct publishing:
+CHANNEL_URL=$(kubectl get inmemorychannel event-channel -o jsonpath='{.status.address.url}')
+echo "Channel URL: $CHANNEL_URL"
+Send an event directly to the channel:
+kubectl exec -it curl-pod -- curl -v "$CHANNEL_URL" \
+  -X POST \
+  -H "Ce-Id: direct-001" \
+  -H "Ce-Specversion: 1.0" \
+  -H "Ce-Type: direct.message" \
+  -H "Ce-Source: direct-sender" \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Direct channel message"}'
+Subtask 6.2: Monitor Channel Activity
+Check subscription status:
+kubectl get subscription channel-subscription -o yaml
+Verify event delivery through channel:
+kubectl logs -l app=event-display --tail=10
+Task 7: Troubleshooting and Monitoring
+Subtask 7.1: Common Troubleshooting Commands
+Check all eventing resources:
+kubectl get brokers,triggers,channels,subscriptions -o wide
+Examine resource events:
+kubectl get events --sort-by=.metadata.creationTimestamp
+Debug trigger issues:
+kubectl describe trigger order-trigger
+Check broker status:
+kubectl get broker event-broker -o yaml
+Subtask 7.2: Performance and Health Monitoring
+Monitor pod resource usage:
+kubectl top pods
+Check service endpoints:
+kubectl get endpoints
+Verify network connectivity:
+kubectl exec -it curl-pod -- nslookup event-display.knative-lab5.svc.cluster.local
+Task 8: Cleanup and Resource Management
+Subtask 8.1: Clean Up Lab Resources
+Delete triggers:
+kubectl delete triggers --all
+Delete subscriptions:
+kubectl delete subscriptions --all
+Delete services and deployments:
+kubectl delete deployment event-display order-processor
+kubectl delete service event-display order-processor
+Delete channels and brokers:
+kubectl delete inmemorychannel event-channel
+kubectl delete broker event-broker
+Delete the curl pod:
+kubectl delete pod curl-pod
+Subtask 8.2: Verify Cleanup
+Confirm all resources are deleted:
+kubectl get all
+kubectl get brokers,triggers,channels,subscriptions
+Optional: Delete the namespace:
+kubectl delete namespace knative-lab5
+Troubleshooting Common Issues
+Issue 1: Broker Not Ready
+Symptoms: Broker shows READY=False Solution:
+
+kubectl describe broker event-broker
+kubectl logs -n knative-eventing -l app=eventing-controller
+Issue 2: Events Not Being Delivered
+Symptoms: No logs in event display service Solutions:
+
+Check trigger configuration:
+kubectl describe trigger order-trigger
+Verify broker URL:
+kubectl get broker event-broker -o jsonpath='{.status.address.url}'
+Check CloudEvents headers format
+Issue 3: Channel Subscription Issues
+Symptoms: Subscription shows not ready Solution:
+
+kubectl describe subscription channel-subscription
+kubectl get inmemorychannel event-channel -o yaml
+Issue 4: Network Connectivity Problems
+Symptoms: Events sent but not received Solutions:
+
+Check service DNS resolution
+Verify service ports and selectors
+Check network policies if any
+Key Concepts Summary
+Brokers
+Purpose: Event mesh for routing events to multiple subscribers
+Benefits: Decoupling, filtering, and fan-out capabilities
+Use Cases: Complex event routing scenarios
+Channels
+Purpose: Event persistence and delivery guarantees
+Types: InMemoryChannel, KafkaChannel, etc.
+Benefits: Reliable event delivery and buffering
+Triggers
+Purpose: Define routing rules from brokers to subscribers
+Filtering: Based on CloudEvents attributes
+Flexibility: Support complex routing logic
+Subscriptions
+Purpose: Direct channel-to-subscriber connections
+Use Cases: Simple point-to-point messaging
+Benefits: Lower latency for direct routing
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Set up Knative Eventing Infrastructure: Created and configured Brokers and Channels to handle event routing and persistence
+Implemented Event Routing Logic: Used Triggers to define sophisticated routing rules based on event attributes
+Created Event-Driven Applications: Built services that respond to specific event types and sources
+Tested Event Delivery: Verified that events are properly routed to the correct subscribers based on filtering criteria
+Explored Advanced Patterns: Implemented complex filtering, catch-all triggers, and direct channel subscriptions
+Mastered Troubleshooting: Learned to diagnose and resolve common issues with event routing and delivery
+Why This Matters
+Understanding Brokers, Channels, and Triggers is crucial for building robust event-driven applications because:
+
+Scalability: These components enable loose coupling between services, allowing independent scaling
+Reliability: Channels provide event persistence and delivery guarantees
+Flexibility: Triggers allow complex routing logic without modifying application code
+Maintainability: Clear separation of concerns between event producers, routing logic, and consumers
+Real-World Applications
+The patterns you've learned apply to:
+
+E-commerce Platforms: Order processing, payment handling, inventory updates
+IoT Systems: Sensor data routing, alert processing, device management
+Microservices Architecture: Service-to-service communication, event sourcing
+Data Processing Pipelines: Stream processing, ETL operations, real-time analytics
+Next Steps
+To further develop your Knative Eventing skills:
+
+Explore different Channel implementations (Kafka, NATS, etc.)
+Implement event transformation and filtering
+Study event sourcing patterns
+Practice with real-world event schemas
+Learn about event replay and dead letter queues
+This lab has provided you with the foundational knowledge needed for the Red Hat Certified Specialist in Event-Driven Application Development exam and practical skills for implementing production event-driven systems.

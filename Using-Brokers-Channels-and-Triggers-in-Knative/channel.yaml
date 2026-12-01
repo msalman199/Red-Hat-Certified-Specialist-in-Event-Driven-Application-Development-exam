@@ -1,0 +1,8 @@
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: event-channel
+  namespace: knative-lab5
+spec:
+  subscribers:
+  - replyURI: http://event-display.knative-lab5.svc.cluster.local
