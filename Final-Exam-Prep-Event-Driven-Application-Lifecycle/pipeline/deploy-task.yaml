@@ -1,0 +1,27 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: deploy-knative
+spec:
+  params:
+  - name: IMAGE
+    description: Image to deploy
+  - name: SERVICE_NAME
+    description: Name of the Knative service
+  workspaces:
+  - name: source
+  steps:
+  - name: deploy
+    image: bitnami/kubectl:latest
+    script: |
+      #!/bin/bash
+      set -e
+      
+      # Update the image in the service configuration
+      sed -i "s|image: .*|image: $(params.IMAGE)|" $(workspaces.source.path)/config/knative-service.yaml
+      
+      # Apply the configuration
+      kubectl apply -f $(workspaces.source.path)/config/knative-service.yaml
+      
+      # Wait for deployment to be ready
+      kubectl wait --for=condition=Ready ksvc/$(params.SERVICE_NAME) --timeout=300s

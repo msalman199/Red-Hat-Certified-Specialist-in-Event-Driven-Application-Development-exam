@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: monitoring-queries
+data:
+  queries.txt: |
+    # Knative Service Metrics
+    - knative_serving_revision_request_count
+    - knative_serving_revision_request_latencies
+    - knative_serving_autoscaler_desired_pods
+    - knative_serving_autoscaler_actual_pods
+    
+    # Event Processing Metrics
+    - knative_eventing_broker_event_count
+    - knative_eventing_trigger_event_count
+    - knative_eventing_event_processing_latencies

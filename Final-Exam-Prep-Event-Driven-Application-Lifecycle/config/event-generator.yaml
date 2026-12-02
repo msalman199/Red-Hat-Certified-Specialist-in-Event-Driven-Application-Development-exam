@@ -1,0 +1,38 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: event-generator
+spec:
+  template:
+    spec:
+      containers:
+      - name: event-sender
+        image: curlimages/curl:latest
+        command:
+        - /bin/sh
+        - -c
+        - |
+          BROKER_URL=$(kubectl get broker order-broker -o jsonpath='{.status.address.url}')
+          
+          # Send order created event
+          curl -v "$BROKER_URL" \
+            -X POST \
+            -H "Ce-Id: order-001" \
+            -H "Ce-Specversion: 1.0" \
+            -H "Ce-Type: com.example.order.created" \
+            -H "Ce-Source: test-generator" \
+            -H "Content-Type: application/json" \
+            -d '{"order_id": "order-001", "customer_id": "cust-123", "total": 1500}'
+          
+          sleep 5
+          
+          # Send order updated event
+          curl -v "$BROKER_URL" \
+            -X POST \
+            -H "Ce-Id: order-002" \
+            -H "Ce-Specversion: 1.0" \
+            -H "Ce-Type: com.example.order.updated" \
+            -H "Ce-Source: test-generator" \
+            -H "Content-Type: application/json" \
+            -d '{"order_id": "order-001", "status": "shipped"}'
+      restartPolicy: Never

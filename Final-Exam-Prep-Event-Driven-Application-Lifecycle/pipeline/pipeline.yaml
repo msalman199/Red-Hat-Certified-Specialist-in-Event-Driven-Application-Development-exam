@@ -1,0 +1,37 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: event-driven-app-pipeline
+spec:
+  params:
+  - name: IMAGE_NAME
+    default: localhost:5000/order-processor
+  - name: IMAGE_TAG
+    default: latest
+  - name: SERVICE_NAME
+    default: order-processor
+  workspaces:
+  - name: shared-data
+  tasks:
+  - name: build-and-push
+    taskRef:
+      name: build-and-push
+    params:
+    - name: IMAGE
+      value: "$(params.IMAGE_NAME):$(params.IMAGE_TAG)"
+    workspaces:
+    - name: source
+      workspace: shared-data
+  - name: deploy
+    taskRef:
+      name: deploy-knative
+    runAfter:
+    - build-and-push
+    params:
+    - name: IMAGE
+      value: "$(params.IMAGE_NAME):$(params.IMAGE_TAG)"
+    - name: SERVICE_NAME
+      value: "$(params.SERVICE_NAME)"
+    workspaces:
+    - name: source
+      workspace: shared-data

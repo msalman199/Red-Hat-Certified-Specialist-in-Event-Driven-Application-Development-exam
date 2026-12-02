@@ -1,0 +1,783 @@
+Lab 20: Final Exam Prep: Event-Driven Application Lifecycle
+Objectives
+By the end of this lab, students will be able to:
+
+Deploy a complete event-driven application using Knative Serving and Eventing
+Implement CI/CD pipelines for event-driven applications using Tekton
+Configure event routing and filtering mechanisms
+Set up autoscaling policies for serverless workloads
+Debug and troubleshoot event flows and application issues
+Monitor application performance and event processing
+Apply best practices for production-ready event-driven architectures
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with containerization and Docker
+Knowledge of YAML configuration files
+Understanding of REST APIs and HTTP protocols
+Basic Linux command-line skills
+Familiarity with Git version control
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines with all necessary tools installed. Simply click Start Lab to access your environment. No need to build your own VM or install software.
+
+Your lab environment includes:
+
+Kubernetes cluster with Knative installed
+Tekton Pipelines for CI/CD
+Git repository access
+Container registry
+Monitoring tools
+Task 1: Develop and Deploy Event-Driven Application
+Subtask 1.1: Create the Application Structure
+First, let's create our event-driven application that will process order events for an e-commerce system.
+
+Create the project directory structure:
+mkdir -p ~/event-driven-app/{src,config,pipeline}
+cd ~/event-driven-app
+Create the main application code:
+cat > src/app.py << 'EOF'
+import json
+import os
+from flask import Flask, request, jsonify
+from cloudevents.http import from_http
+import logging
+
+app = Flask(__name__)
+logging.basicConfig(level=logging.INFO)
+
+@app.route('/', methods=['POST'])
+def handle_event():
+    try:
+        # Parse CloudEvent
+        event = from_http(request.headers, request.get_data())
+        
+        # Log event details
+        app.logger.info(f"Received event: {event['type']}")
+        app.logger.info(f"Event data: {event.data}")
+        
+        # Process different event types
+        if event['type'] == 'com.example.order.created':
+            return process_order_created(event.data)
+        elif event['type'] == 'com.example.order.updated':
+            return process_order_updated(event.data)
+        else:
+            app.logger.warning(f"Unknown event type: {event['type']}")
+            return jsonify({"status": "ignored"}), 200
+            
+    except Exception as e:
+        app.logger.error(f"Error processing event: {str(e)}")
+        return jsonify({"error": str(e)}), 500
+
+def process_order_created(data):
+    """Process order creation event"""
+    order_id = data.get('order_id')
+    customer_id = data.get('customer_id')
+    total = data.get('total', 0)
+    
+    app.logger.info(f"Processing new order {order_id} for customer {customer_id}")
+    
+    # Simulate order processing logic
+    if total > 1000:
+        # Send high-value order notification
+        app.logger.info(f"High-value order detected: ${total}")
+    
+    return jsonify({
+        "status": "processed",
+        "order_id": order_id,
+        "action": "order_created"
+    }), 200
+
+def process_order_updated(data):
+    """Process order update event"""
+    order_id = data.get('order_id')
+    status = data.get('status')
+    
+    app.logger.info(f"Order {order_id} status updated to {status}")
+    
+    return jsonify({
+        "status": "processed",
+        "order_id": order_id,
+        "action": "order_updated"
+    }), 200
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    return jsonify({"status": "healthy"}), 200
+
+if __name__ == '__main__':
+    port = int(os.environ.get('PORT', 8080))
+    app.run(host='0.0.0.0', port=port)
+EOF
+Create requirements file:
+cat > src/requirements.txt << 'EOF'
+Flask==2.3.3
+cloudevents==1.10.1
+gunicorn==21.2.0
+EOF
+Create Dockerfile:
+cat > src/Dockerfile << 'EOF'
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app.py .
+
+EXPOSE 8080
+
+CMD ["gunicorn", "--bind", "0.0.0.0:8080", "--workers", "1", "app:app"]
+EOF
+Subtask 1.2: Deploy with Knative Serving
+Create Knative Service configuration:
+cat > config/knative-service.yaml << 'EOF'
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: order-processor
+  namespace: default
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "10"
+        autoscaling.knative.dev/target: "5"
+    spec:
+      containers:
+      - image: order-processor:latest
+        ports:
+        - containerPort: 8080
+        env:
+        - name: PORT
+          value: "8080"
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 15
+          periodSeconds: 20
+EOF
+Build and push the container image:
+# Build the image
+docker build -t order-processor:latest src/
+
+# Tag for local registry (assuming local registry is available)
+docker tag order-processor:latest localhost:5000/order-processor:latest
+
+# Push to registry
+docker push localhost:5000/order-processor:latest
+Update service configuration with registry URL:
+sed -i 's|image: order-processor:latest|image: localhost:5000/order-processor:latest|' config/knative-service.yaml
+Deploy the Knative service:
+kubectl apply -f config/knative-service.yaml
+Verify deployment:
+# Check service status
+kubectl get ksvc order-processor
+
+# Get service URL
+kubectl get ksvc order-processor -o jsonpath='{.status.url}'
+Task 2: Implement CI/CD Pipeline
+Subtask 2.1: Create Tekton Pipeline Resources
+Create pipeline tasks:
+cat > pipeline/build-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-and-push
+spec:
+  params:
+  - name: IMAGE
+    description: Name (reference) of the image to build.
+  - name: DOCKERFILE
+    description: Path to the Dockerfile to build.
+    default: ./Dockerfile
+  workspaces:
+  - name: source
+  steps:
+  - name: build-and-push
+    image: gcr.io/kaniko-project/executor:latest
+    args:
+    - --dockerfile=$(params.DOCKERFILE)
+    - --destination=$(params.IMAGE)
+    - --context=$(workspaces.source.path)/src
+    - --skip-tls-verify
+    volumeMounts:
+    - name: kaniko-secret
+      mountPath: /kaniko/.docker
+  volumes:
+  - name: kaniko-secret
+    secret:
+      secretName: regcred
+      items:
+      - key: .dockerconfigjson
+        path: config.json
+EOF
+Create deployment task:
+cat > pipeline/deploy-task.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: deploy-knative
+spec:
+  params:
+  - name: IMAGE
+    description: Image to deploy
+  - name: SERVICE_NAME
+    description: Name of the Knative service
+  workspaces:
+  - name: source
+  steps:
+  - name: deploy
+    image: bitnami/kubectl:latest
+    script: |
+      #!/bin/bash
+      set -e
+      
+      # Update the image in the service configuration
+      sed -i "s|image: .*|image: $(params.IMAGE)|" $(workspaces.source.path)/config/knative-service.yaml
+      
+      # Apply the configuration
+      kubectl apply -f $(workspaces.source.path)/config/knative-service.yaml
+      
+      # Wait for deployment to be ready
+      kubectl wait --for=condition=Ready ksvc/$(params.SERVICE_NAME) --timeout=300s
+EOF
+Create the main pipeline:
+cat > pipeline/pipeline.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: event-driven-app-pipeline
+spec:
+  params:
+  - name: IMAGE_NAME
+    default: localhost:5000/order-processor
+  - name: IMAGE_TAG
+    default: latest
+  - name: SERVICE_NAME
+    default: order-processor
+  workspaces:
+  - name: shared-data
+  tasks:
+  - name: build-and-push
+    taskRef:
+      name: build-and-push
+    params:
+    - name: IMAGE
+      value: "$(params.IMAGE_NAME):$(params.IMAGE_TAG)"
+    workspaces:
+    - name: source
+      workspace: shared-data
+  - name: deploy
+    taskRef:
+      name: deploy-knative
+    runAfter:
+    - build-and-push
+    params:
+    - name: IMAGE
+      value: "$(params.IMAGE_NAME):$(params.IMAGE_TAG)"
+    - name: SERVICE_NAME
+      value: "$(params.SERVICE_NAME)"
+    workspaces:
+    - name: source
+      workspace: shared-data
+EOF
+Subtask 2.2: Set Up Git Integration
+Create Git repository secret:
+kubectl create secret generic git-credentials \
+  --from-literal=username=your-username \
+  --from-literal=password=your-token
+Create PipelineRun with Git source:
+cat > pipeline/pipelinerun.yaml << 'EOF'
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: event-driven-app-run
+spec:
+  pipelineRef:
+    name: event-driven-app-pipeline
+  params:
+  - name: IMAGE_TAG
+    value: "v1.0.0"
+  workspaces:
+  - name: shared-data
+    volumeClaimTemplate:
+      spec:
+        accessModes:
+        - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+EOF
+Apply pipeline resources:
+kubectl apply -f pipeline/build-task.yaml
+kubectl apply -f pipeline/deploy-task.yaml
+kubectl apply -f pipeline/pipeline.yaml
+Run the pipeline:
+kubectl apply -f pipeline/pipelinerun.yaml
+Monitor pipeline execution:
+# Watch pipeline run status
+kubectl get pipelinerun event-driven-app-run -w
+
+# Get detailed logs
+tkn pipelinerun logs event-driven-app-run -f
+Task 3: Configure Event Routing and Autoscaling
+Subtask 3.1: Set Up Knative Eventing
+Create event source (Kafka source):
+cat > config/kafka-source.yaml << 'EOF'
+apiVersion: sources.knative.dev/v1beta1
+kind: KafkaSource
+metadata:
+  name: order-events-source
+spec:
+  consumerGroup: order-processor-group
+  bootstrapServers:
+  - kafka-cluster-kafka-bootstrap.kafka:9092
+  topics:
+  - order-events
+  sink:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: order-processor
+EOF
+Create event broker:
+cat > config/broker.yaml << 'EOF'
+apiVersion: eventing.knative.dev/v1
+kind: Broker
+metadata:
+  name: order-broker
+  namespace: default
+spec:
+  config:
+    apiVersion: v1
+    kind: ConfigMap
+    name: kafka-broker-config
+    namespace: knative-eventing
+EOF
+Create event triggers with filtering:
+cat > config/triggers.yaml << 'EOF'
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-created-trigger
+spec:
+  broker: order-broker
+  filter:
+    attributes:
+      type: com.example.order.created
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: order-processor
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-updated-trigger
+spec:
+  broker: order-broker
+  filter:
+    attributes:
+      type: com.example.order.updated
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: order-processor
+EOF
+Subtask 3.2: Configure Advanced Autoscaling
+Update service with advanced autoscaling:
+cat > config/autoscaling-service.yaml << 'EOF'
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: order-processor
+  namespace: default
+spec:
+  template:
+    metadata:
+      annotations:
+        # Autoscaling configuration
+        autoscaling.knative.dev/class: "kpa.autoscaling.knative.dev"
+        autoscaling.knative.dev/metric: "concurrency"
+        autoscaling.knative.dev/target: "10"
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "100"
+        autoscaling.knative.dev/scaleDownDelay: "30s"
+        autoscaling.knative.dev/scaleUpDelay: "0s"
+        autoscaling.knative.dev/targetUtilizationPercentage: "70"
+        # Enable scale-to-zero
+        autoscaling.knative.dev/scaleToZeroGracePeriod: "30s"
+    spec:
+      containers:
+      - image: localhost:5000/order-processor:latest
+        ports:
+        - containerPort: 8080
+        env:
+        - name: PORT
+          value: "8080"
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 15
+          periodSeconds: 10
+EOF
+Apply eventing and autoscaling configurations:
+kubectl apply -f config/broker.yaml
+kubectl apply -f config/triggers.yaml
+kubectl apply -f config/autoscaling-service.yaml
+Verify eventing setup:
+# Check broker status
+kubectl get broker order-broker
+
+# Check triggers
+kubectl get triggers
+
+# Check service autoscaling annotations
+kubectl describe ksvc order-processor
+Task 4: Debug and Troubleshoot Application and Event Flows
+Subtask 4.1: Set Up Monitoring and Logging
+Create event generator for testing:
+cat > config/event-generator.yaml << 'EOF'
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: event-generator
+spec:
+  template:
+    spec:
+      containers:
+      - name: event-sender
+        image: curlimages/curl:latest
+        command:
+        - /bin/sh
+        - -c
+        - |
+          BROKER_URL=$(kubectl get broker order-broker -o jsonpath='{.status.address.url}')
+          
+          # Send order created event
+          curl -v "$BROKER_URL" \
+            -X POST \
+            -H "Ce-Id: order-001" \
+            -H "Ce-Specversion: 1.0" \
+            -H "Ce-Type: com.example.order.created" \
+            -H "Ce-Source: test-generator" \
+            -H "Content-Type: application/json" \
+            -d '{"order_id": "order-001", "customer_id": "cust-123", "total": 1500}'
+          
+          sleep 5
+          
+          # Send order updated event
+          curl -v "$BROKER_URL" \
+            -X POST \
+            -H "Ce-Id: order-002" \
+            -H "Ce-Specversion: 1.0" \
+            -H "Ce-Type: com.example.order.updated" \
+            -H "Ce-Source: test-generator" \
+            -H "Content-Type: application/json" \
+            -d '{"order_id": "order-001", "status": "shipped"}'
+      restartPolicy: Never
+EOF
+Create debugging tools deployment:
+cat > config/debug-tools.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: debug-tools
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: debug-tools
+  template:
+    metadata:
+      labels:
+        app: debug-tools
+    spec:
+      containers:
+      - name: debug
+        image: nicolaka/netshoot:latest
+        command: ["/bin/bash"]
+        args: ["-c", "while true; do sleep 30; done;"]
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+EOF
+Subtask 4.2: Implement Troubleshooting Procedures
+Apply debugging resources:
+kubectl apply -f config/debug-tools.yaml
+kubectl apply -f config/event-generator.yaml
+Create troubleshooting script:
+cat > troubleshoot.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Event-Driven Application Troubleshooting ==="
+
+echo "1. Checking Knative Service Status..."
+kubectl get ksvc order-processor -o wide
+
+echo -e "\n2. Checking Pod Status..."
+kubectl get pods -l serving.knative.dev/service=order-processor
+
+echo -e "\n3. Checking Service Logs..."
+kubectl logs -l serving.knative.dev/service=order-processor --tail=50
+
+echo -e "\n4. Checking Broker Status..."
+kubectl get broker order-broker -o yaml
+
+echo -e "\n5. Checking Triggers..."
+kubectl get triggers -o wide
+
+echo -e "\n6. Checking Event Sources..."
+kubectl get kafkasource order-events-source 2>/dev/null || echo "No Kafka source found"
+
+echo -e "\n7. Testing Service Endpoint..."
+SERVICE_URL=$(kubectl get ksvc order-processor -o jsonpath='{.status.url}')
+echo "Service URL: $SERVICE_URL"
+
+if [ ! -z "$SERVICE_URL" ]; then
+    echo "Testing health endpoint..."
+    curl -s "$SERVICE_URL/health" || echo "Health check failed"
+fi
+
+echo -e "\n8. Checking Autoscaling Metrics..."
+kubectl get hpa -l serving.knative.dev/service=order-processor 2>/dev/null || echo "No HPA found"
+
+echo -e "\n9. Checking Events..."
+kubectl get events --sort-by=.metadata.creationTimestamp | tail -10
+
+echo -e "\n=== Troubleshooting Complete ==="
+EOF
+
+chmod +x troubleshoot.sh
+Run troubleshooting:
+./troubleshoot.sh
+Test event flow:
+# Get broker URL
+BROKER_URL=$(kubectl get broker order-broker -o jsonpath='{.status.address.url}')
+
+# Send test event
+curl -v "$BROKER_URL" \
+  -X POST \
+  -H "Ce-Id: test-001" \
+  -H "Ce-Specversion: 1.0" \
+  -H "Ce-Type: com.example.order.created" \
+  -H "Ce-Source: manual-test" \
+  -H "Content-Type: application/json" \
+  -d '{"order_id": "test-001", "customer_id": "test-customer", "total": 500}'
+Monitor application scaling:
+# Watch pod scaling
+watch kubectl get pods -l serving.knative.dev/service=order-processor
+
+# Generate load to trigger scaling
+for i in {1..20}; do
+  curl -X POST "$BROKER_URL" \
+    -H "Ce-Id: load-test-$i" \
+    -H "Ce-Specversion: 1.0" \
+    -H "Ce-Type: com.example.order.created" \
+    -H "Ce-Source: load-test" \
+    -H "Content-Type: application/json" \
+    -d "{\"order_id\": \"load-$i\", \"customer_id\": \"customer-$i\", \"total\": $((RANDOM % 2000))}" &
+done
+Subtask 4.3: Performance Monitoring
+Create monitoring dashboard configuration:
+cat > config/monitoring.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: monitoring-queries
+data:
+  queries.txt: |
+    # Knative Service Metrics
+    - knative_serving_revision_request_count
+    - knative_serving_revision_request_latencies
+    - knative_serving_autoscaler_desired_pods
+    - knative_serving_autoscaler_actual_pods
+    
+    # Event Processing Metrics
+    - knative_eventing_broker_event_count
+    - knative_eventing_trigger_event_count
+    - knative_eventing_event_processing_latencies
+EOF
+Create performance test script:
+cat > performance-test.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Performance Testing Event-Driven Application ==="
+
+BROKER_URL=$(kubectl get broker order-broker -o jsonpath='{.status.address.url}')
+SERVICE_URL=$(kubectl get ksvc order-processor -o jsonpath='{.status.url}')
+
+echo "Broker URL: $BROKER_URL"
+echo "Service URL: $SERVICE_URL"
+
+# Test 1: Single event processing time
+echo -e "\n1. Testing single event processing..."
+start_time=$(date +%s%N)
+curl -s "$BROKER_URL" \
+  -X POST \
+  -H "Ce-Id: perf-test-1" \
+  -H "Ce-Specversion: 1.0" \
+  -H "Ce-Type: com.example.order.created" \
+  -H "Ce-Source: perf-test" \
+  -H "Content-Type: application/json" \
+  -d '{"order_id": "perf-001", "customer_id": "perf-customer", "total": 1000}'
+end_time=$(date +%s%N)
+duration=$(( (end_time - start_time) / 1000000 ))
+echo "Single event processing time: ${duration}ms"
+
+# Test 2: Burst event processing
+echo -e "\n2. Testing burst event processing (10 events)..."
+start_time=$(date +%s%N)
+for i in {1..10}; do
+  curl -s "$BROKER_URL" \
+    -X POST \
+    -H "Ce-Id: burst-test-$i" \
+    -H "Ce-Specversion: 1.0" \
+    -H "Ce-Type: com.example.order.created" \
+    -H "Ce-Source: burst-test" \
+    -H "Content-Type: application/json" \
+    -d "{\"order_id\": \"burst-$i\", \"customer_id\": \"burst-customer\", \"total\": $((i * 100))}" &
+done
+wait
+end_time=$(date +%s%N)
+duration=$(( (end_time - start_time) / 1000000 ))
+echo "Burst processing time (10 events): ${duration}ms"
+
+# Test 3: Check scaling behavior
+echo -e "\n3. Monitoring scaling behavior..."
+echo "Initial pod count:"
+kubectl get pods -l serving.knative.dev/service=order-processor --no-headers | wc -l
+
+echo "Generating sustained load..."
+for i in {1..50}; do
+  curl -s "$BROKER_URL" \
+    -X POST \
+    -H "Ce-Id: scale-test-$i" \
+    -H "Ce-Specversion: 1.0" \
+    -H "Ce-Type: com.example.order.created" \
+    -H "Ce-Source: scale-test" \
+    -H "Content-Type: application/json" \
+    -d "{\"order_id\": \"scale-$i\", \"customer_id\": \"scale-customer\", \"total\": $((i * 50))}" &
+  
+  if [ $((i % 10)) -eq 0 ]; then
+    echo "Sent $i events, current pod count: $(kubectl get pods -l serving.knative.dev/service=order-processor --no-headers | wc -l)"
+    sleep 2
+  fi
+done
+
+wait
+echo "Final pod count after load:"
+kubectl get pods -l serving.knative.dev/service=order-processor --no-headers | wc -l
+
+echo -e "\n=== Performance Testing Complete ==="
+EOF
+
+chmod +x performance-test.sh
+Run performance tests:
+./performance-test.sh
+Common Troubleshooting Issues and Solutions
+Issue 1: Service Not Receiving Events
+Symptoms: Events are sent to broker but service logs show no activity.
+
+Solution:
+
+# Check trigger configuration
+kubectl describe trigger order-created-trigger
+
+# Verify broker is ready
+kubectl get broker order-broker -o yaml
+
+# Check event format
+kubectl logs -l serving.knative.dev/service=order-processor
+Issue 2: Autoscaling Not Working
+Symptoms: Pods don't scale up under load or don't scale down to zero.
+
+Solution:
+
+# Check autoscaling annotations
+kubectl describe ksvc order-processor
+
+# Verify metrics are being collected
+kubectl get hpa
+
+# Check resource requests and limits
+kubectl get ksvc order-processor -o yaml | grep -A 10 resources
+Issue 3: Pipeline Failures
+Symptoms: Tekton pipeline runs fail during build or deploy stages.
+
+Solution:
+
+# Check pipeline run logs
+tkn pipelinerun logs event-driven-app-run
+
+# Verify secrets and permissions
+kubectl get secrets
+kubectl describe secret regcred
+
+# Check task definitions
+kubectl describe task build-and-push
+Issue 4: Event Routing Problems
+Symptoms: Events are not reaching the correct service or are being dropped.
+
+Solution:
+
+# Check event attributes and filters
+kubectl get triggers -o yaml
+
+# Verify broker configuration
+kubectl describe broker order-broker
+
+# Test event format manually
+curl -v "$BROKER_URL" -X POST -H "Ce-Type: com.example.order.created" ...
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Developed and deployed a complete event-driven application using Knative Serving, implementing proper health checks and resource management
+Implemented CI/CD pipelines using Tekton to automate the build, test, and deployment process for your event-driven applications
+Configured advanced event routing using Knative Eventing with brokers, triggers, and event filtering to ensure events reach the correct services
+Set up sophisticated autoscaling policies that respond to event load and can scale to zero when idle, optimizing resource usage
+Mastered debugging and troubleshooting techniques for event-driven architectures, including monitoring event flows, diagnosing scaling issues, and performance testing
+This lab simulates real-world scenarios you'll encounter in the Red Hat Certified Specialist in Event-Driven Application Development (EX482) exam. The skills you've practiced - from application lifecycle management to event routing and troubleshooting - are essential for building production-ready, scalable event-driven systems.
+
+Key takeaways for exam success:
+
+Always verify event format and routing configuration when troubleshooting
+Monitor autoscaling metrics to ensure optimal performance
+Use proper CI/CD practices for reliable deployments
+Implement comprehensive logging and monitoring for production systems
+Test event flows thoroughly before deploying to production
+You're now well-prepared to tackle complex event-driven application scenarios and demonstrate your expertise in the EX482 certification exam.
