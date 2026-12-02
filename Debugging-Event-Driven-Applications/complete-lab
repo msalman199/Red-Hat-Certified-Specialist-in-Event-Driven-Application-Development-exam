@@ -1,0 +1,439 @@
+Lab 13: Debugging Event-Driven Applications
+Objectives
+By the end of this lab, students will be able to:
+
+Use OpenShift CLI (oc) and Web Console to trace event flows in event-driven applications
+Debug failed event deliveries using logs and trace information
+Identify common issues in event-driven architectures
+Apply debugging techniques to troubleshoot Knative Eventing components
+Analyze event delivery patterns and failure scenarios
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with OpenShift fundamentals
+Knowledge of event-driven architecture concepts
+Experience with command-line interfaces
+Understanding of YAML configuration files
+Basic knowledge of Knative Eventing components
+Lab Environment
+Ready-to-Use Cloud Machines: Al Nafi provides Linux-based cloud machines with OpenShift pre-installed. Simply click Start Lab to begin - no need to build your own VM or install additional software.
+
+Your lab environment includes:
+
+OpenShift cluster with Knative Eventing installed
+Pre-configured CLI tools (oc, kubectl)
+Sample event-driven applications
+Monitoring and logging tools
+Task 1: Use oc CLI and OpenShift Web Console to trace event flows
+Subtask 1.1: Set up the Lab Environment
+First, let's verify our environment and create a dedicated namespace for our debugging exercises.
+
+Verify OpenShift connection:
+oc whoami
+oc cluster-info
+Create a new project for the lab:
+oc new-project event-debug-lab
+oc project event-debug-lab
+Verify Knative Eventing installation:
+oc get pods -n knative-eventing
+oc api-resources | grep eventing
+Subtask 1.2: Deploy Sample Event-Driven Application
+Let's deploy a sample event-driven application that we can use for debugging exercises.
+
+Create an event source (PingSource):
+cat << EOF | oc apply -f -
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: ping-source
+  namespace: event-debug-lab
+spec:
+  schedule: "*/2 * * * *"
+  contentType: "application/json"
+  data: '{"message": "Hello from PingSource", "timestamp": "2024-01-01T00:00:00Z"}'
+  sink:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-display
+EOF
+Create an event display service:
+cat << EOF | oc apply -f -
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: event-display
+  namespace: event-debug-lab
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+    spec:
+      containers:
+      - image: gcr.io/knative-releases/knative.dev/eventing-contrib/cmd/event_display
+        name: event-display
+        ports:
+        - containerPort: 8080
+EOF
+Create a broker for more complex event routing:
+cat << EOF | oc apply -f -
+apiVersion: eventing.knative.dev/v1
+kind: Broker
+metadata:
+  name: default
+  namespace: event-debug-lab
+spec: {}
+EOF
+Create a trigger to route events:
+cat << EOF | oc apply -f -
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: event-display-trigger
+  namespace: event-debug-lab
+spec:
+  broker: default
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-display
+EOF
+Subtask 1.3: Trace Event Flows Using oc CLI
+Now let's learn how to trace events using the OpenShift CLI.
+
+List all event-related resources:
+oc get pingsources,brokers,triggers,services.serving.knative.dev
+Check the status of event sources:
+oc describe pingsource ping-source
+Monitor events in real-time:
+oc get events --watch
+Check broker status and configuration:
+oc describe broker default
+Examine trigger configuration:
+oc describe trigger event-display-trigger
+View service logs to see incoming events:
+oc logs -l serving.knative.dev/service=event-display -c user-container --follow
+Subtask 1.4: Use OpenShift Web Console for Event Tracing
+Access the OpenShift Web Console:
+
+Open your browser and navigate to the OpenShift console URL
+Log in with your credentials
+Navigate to the Developer perspective:
+
+Click on Developer in the left sidebar
+Select your project: event-debug-lab
+View the Topology:
+
+Click on Topology to see your event-driven application components
+Observe the connections between PingSource, Broker, Trigger, and Service
+Monitor Events through the Console:
+
+Go to Observe → Events
+Filter events by your namespace
+Look for events related to your Knative components
+Check Pod Logs:
+
+In Topology view, click on the event-display service
+Click on View logs to see the event processing logs
+Subtask 1.5: Advanced Event Tracing Techniques
+Use labels to trace specific events:
+oc get events --field-selector involvedObject.name=ping-source
+Check event delivery status:
+oc get events --field-selector reason=TriggerReconciled
+Monitor broker ingress and filter pods:
+oc get pods -l eventing.knative.dev/broker=default
+oc logs -l eventing.knative.dev/broker=default --all-containers=true
+Trace event flow through the system:
+# Check PingSource controller logs
+oc logs -n knative-eventing -l app=pingsource-mt-adapter
+
+# Check broker ingress logs
+oc logs -l eventing.knative.dev/brokerRole=ingress
+
+# Check broker filter logs  
+oc logs -l eventing.knative.dev/brokerRole=filter
+Task 2: Debug failed event deliveries using logs and trace information
+Subtask 2.1: Create Scenarios with Failed Event Deliveries
+Let's intentionally create some failure scenarios to practice debugging.
+
+Create a broken event display service:
+cat << EOF | oc apply -f -
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: broken-event-display
+  namespace: event-debug-lab
+spec:
+  template:
+    spec:
+      containers:
+      - image: gcr.io/knative-releases/knative.dev/eventing-contrib/cmd/event_display
+        name: broken-event-display
+        ports:
+        - containerPort: 9999  # Wrong port intentionally
+        env:
+        - name: BROKEN_CONFIG
+          value: "true"
+EOF
+Create a trigger pointing to the broken service:
+cat << EOF | oc apply -f -
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: broken-trigger
+  namespace: event-debug-lab
+spec:
+  broker: default
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: broken-event-display
+EOF
+Create a PingSource with invalid configuration:
+cat << EOF | oc apply -f -
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: broken-ping-source
+  namespace: event-debug-lab
+spec:
+  schedule: "invalid-cron-expression"
+  contentType: "application/json"
+  data: '{"message": "This will fail"}'
+  sink:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: nonexistent-service
+EOF
+Subtask 2.2: Debug Failed Event Deliveries
+Now let's learn how to identify and debug these failures.
+
+Check resource status for errors:
+oc get pingsources
+oc describe pingsource broken-ping-source
+Look for error events:
+oc get events --field-selector type=Warning
+oc get events --field-selector involvedObject.name=broken-ping-source
+Check trigger status:
+oc describe trigger broken-trigger
+Examine service readiness:
+oc get ksvc broken-event-display
+oc describe ksvc broken-event-display
+Check pod status and logs:
+oc get pods -l serving.knative.dev/service=broken-event-display
+oc logs -l serving.knative.dev/service=broken-event-display --all-containers=true
+Subtask 2.3: Analyze Event Delivery Failures
+Check broker delivery status:
+oc describe broker default
+Examine trigger delivery metrics:
+oc get trigger broken-trigger -o yaml
+Look for delivery retry attempts:
+oc get events --field-selector reason=TriggerReconcileFailed
+Check dead letter queue (if configured):
+# First, let's add a dead letter sink to our trigger
+cat << EOF | oc apply -f -
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: trigger-with-dlq
+  namespace: event-debug-lab
+spec:
+  broker: default
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: broken-event-display
+  delivery:
+    retry: 3
+    deadLetterSink:
+      ref:
+        apiVersion: serving.knative.dev/v1
+        kind: Service
+        name: event-display
+EOF
+Subtask 2.4: Use Advanced Debugging Techniques
+Enable debug logging for Knative components:
+# Check current logging configuration
+oc get configmap config-logging -n knative-eventing -o yaml
+
+# Create a patch to enable debug logging
+cat << EOF | oc apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: config-logging
+  namespace: knative-eventing
+data:
+  loglevel.controller: "debug"
+  loglevel.webhook: "debug"
+EOF
+Monitor component logs with increased verbosity:
+# Monitor eventing controller logs
+oc logs -n knative-eventing -l app=eventing-controller --follow
+
+# Monitor webhook logs
+oc logs -n knative-eventing -l app=eventing-webhook --follow
+Use port-forwarding to inspect broker internals:
+# Port-forward to broker ingress
+oc port-forward -n event-debug-lab svc/default-broker-ingress 8080:80 &
+
+# Send a test event directly
+curl -X POST http://localhost:8080 \
+  -H "Ce-Id: test-event-123" \
+  -H "Ce-Source: debug-test" \
+  -H "Ce-Type: com.example.test" \
+  -H "Ce-Specversion: 1.0" \
+  -H "Content-Type: application/json" \
+  -d '{"test": "data"}'
+Subtask 2.5: Fix the Issues and Verify
+Fix the broken PingSource:
+cat << EOF | oc apply -f -
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: broken-ping-source
+  namespace: event-debug-lab
+spec:
+  schedule: "*/3 * * * *"  # Fixed cron expression
+  contentType: "application/json"
+  data: '{"message": "Now this works!"}'
+  sink:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-display  # Fixed service name
+EOF
+Fix the broken service:
+cat << EOF | oc apply -f -
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: broken-event-display
+  namespace: event-debug-lab
+spec:
+  template:
+    spec:
+      containers:
+      - image: gcr.io/knative-releases/knative.dev/eventing-contrib/cmd/event_display
+        name: broken-event-display
+        ports:
+        - containerPort: 8080  # Fixed port
+EOF
+Verify the fixes:
+# Check resource status
+oc get pingsources,triggers,ksvc
+
+# Monitor events to confirm delivery
+oc logs -l serving.knative.dev/service=event-display --follow
+oc logs -l serving.knative.dev/service=broken-event-display --follow
+Subtask 2.6: Create a Debugging Checklist
+Based on our debugging experience, let's create a systematic approach:
+
+Create a debugging script:
+cat << 'EOF' > debug-events.sh
+#!/bin/bash
+
+NAMESPACE=${1:-event-debug-lab}
+
+echo "=== Event-Driven Application Debug Report ==="
+echo "Namespace: $NAMESPACE"
+echo "Timestamp: $(date)"
+echo
+
+echo "=== Resource Status ==="
+oc get pingsources,brokers,triggers,ksvc -n $NAMESPACE
+
+echo -e "\n=== Recent Events ==="
+oc get events -n $NAMESPACE --sort-by='.lastTimestamp' | tail -10
+
+echo -e "\n=== Warning Events ==="
+oc get events -n $NAMESPACE --field-selector type=Warning
+
+echo -e "\n=== Broker Status ==="
+oc describe broker -n $NAMESPACE
+
+echo -e "\n=== Trigger Status ==="
+oc describe triggers -n $NAMESPACE
+
+echo -e "\n=== Service Status ==="
+oc get ksvc -n $NAMESPACE -o wide
+
+echo -e "\n=== Pod Status ==="
+oc get pods -n $NAMESPACE
+
+echo -e "\n=== Recent Logs (last 50 lines) ==="
+for pod in $(oc get pods -n $NAMESPACE -o name); do
+    echo "--- Logs for $pod ---"
+    oc logs $pod -n $NAMESPACE --tail=10 2>/dev/null || echo "No logs available"
+done
+
+EOF
+
+chmod +x debug-events.sh
+Run the debugging script:
+./debug-events.sh event-debug-lab
+Troubleshooting Common Issues
+Issue 1: Events Not Being Delivered
+Symptoms: No events appearing in subscriber logs
+
+Debug Steps:
+
+# Check if source is running
+oc get pingsources
+oc describe pingsource <source-name>
+
+# Check broker status
+oc describe broker default
+
+# Check trigger configuration
+oc describe trigger <trigger-name>
+
+# Verify service is ready
+oc get ksvc
+Issue 2: Service Not Scaling Up
+Symptoms: Events sent but service pods not starting
+
+Debug Steps:
+
+# Check service configuration
+oc describe ksvc <service-name>
+
+# Check for resource constraints
+oc describe nodes
+
+# Check service logs
+oc logs -l serving.knative.dev/service=<service-name>
+Issue 3: Authentication/Authorization Issues
+Symptoms: 403 Forbidden errors in logs
+
+Debug Steps:
+
+# Check service account permissions
+oc describe sa default
+
+# Check RBAC policies
+oc describe rolebindings
+oc describe clusterrolebindings | grep knative
+Conclusion
+In this lab, you have successfully learned how to debug event-driven applications in OpenShift using both CLI tools and the Web Console. You have gained hands-on experience with:
+
+Event Flow Tracing: Using oc CLI and OpenShift Web Console to monitor and trace event flows through Knative Eventing components
+Failure Analysis: Identifying and analyzing failed event deliveries using logs, events, and resource status information
+Debugging Techniques: Applying systematic debugging approaches to troubleshoot common issues in event-driven architectures
+Problem Resolution: Fixing configuration issues and verifying that solutions work correctly
+These debugging skills are essential for maintaining reliable event-driven applications in production environments. The techniques you've learned will help you quickly identify and resolve issues, ensuring your event-driven systems operate smoothly and efficiently.
+
+Key Takeaways:
+
+Always start debugging by checking resource status and recent events
+Use multiple information sources: logs, events, resource descriptions, and metrics
+Create systematic debugging procedures and scripts for consistent troubleshooting
+Test your fixes thoroughly to ensure they resolve the underlying issues
+Document common issues and solutions for future reference
+This knowledge directly supports the Red Hat Certified Specialist in Event-Driven Application Development exam objectives and prepares you for real-world debugging scenarios in enterprise OpenShift environments.
