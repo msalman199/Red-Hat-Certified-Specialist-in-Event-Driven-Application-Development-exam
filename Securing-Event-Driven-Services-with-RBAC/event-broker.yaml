@@ -1,0 +1,11 @@
+apiVersion: eventing.knative.dev/v1
+kind: Broker
+metadata:
+  name: demo-broker
+  namespace: event-rbac-demo
+spec:
+  config:
+    apiVersion: v1
+    kind: ConfigMap
+    name: config-br-default-channel
+    namespace: knative-eventing

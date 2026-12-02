@@ -1,0 +1,13 @@
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: developer-ping-source
+  namespace: event-rbac-demo
+spec:
+  schedule: "*/2 * * * *"
+  data: '{"message": "Hello from developer"}'
+  sink:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-receiver

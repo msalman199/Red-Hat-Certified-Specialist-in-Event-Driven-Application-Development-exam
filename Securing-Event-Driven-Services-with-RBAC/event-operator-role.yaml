@@ -1,0 +1,24 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: event-operator
+rules:
+# Full Knative Eventing permissions
+- apiGroups: ["eventing.knative.dev"]
+  resources: ["*"]
+  verbs: ["*"]
+# Event sources permissions
+- apiGroups: ["sources.knative.dev"]
+  resources: ["*"]
+  verbs: ["*"]
+# Messaging permissions
+- apiGroups: ["messaging.knative.dev"]
+  resources: ["*"]
+  verbs: ["*"]
+# Basic Kubernetes resources
+- apiGroups: [""]
+  resources: ["pods", "services", "configmaps", "secrets", "events"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch"]

@@ -1,0 +1,15 @@
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: demo-trigger
+  namespace: event-rbac-demo
+spec:
+  broker: demo-broker
+  filter:
+    attributes:
+      type: demo.event
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-receiver

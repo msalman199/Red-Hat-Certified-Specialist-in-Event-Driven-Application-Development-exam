@@ -1,0 +1,42 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: event-developer-binding
+  namespace: event-rbac-demo
+subjects:
+- kind: ServiceAccount
+  name: event-developer
+  namespace: event-rbac-demo
+roleRef:
+  kind: ClusterRole
+  name: event-developer
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: event-operator-binding
+  namespace: event-rbac-demo
+subjects:
+- kind: ServiceAccount
+  name: event-operator
+  namespace: event-rbac-demo
+roleRef:
+  kind: ClusterRole
+  name: event-operator
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: event-viewer-binding
+  namespace: event-rbac-demo
+subjects:
+- kind: ServiceAccount
+  name: event-viewer
+  namespace: event-rbac-demo
+roleRef:
+  kind: ClusterRole
+  name: event-viewer
+  apiGroup: rbac.authorization.k8s.io

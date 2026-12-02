@@ -1,0 +1,20 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: event-developer
+rules:
+# Knative Serving permissions
+- apiGroups: ["serving.knative.dev"]
+  resources: ["services", "configurations", "revisions", "routes"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+# Basic Kubernetes resources
+- apiGroups: [""]
+  resources: ["pods", "services", "configmaps", "secrets"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+# Limited eventing permissions (no event sources)
+- apiGroups: ["eventing.knative.dev"]
+  resources: ["triggers", "subscriptions"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]

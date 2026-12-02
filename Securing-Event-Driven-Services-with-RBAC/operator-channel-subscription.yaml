@@ -1,0 +1,22 @@
+---
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: operator-channel
+  namespace: event-rbac-demo
+---
+apiVersion: messaging.knative.dev/v1
+kind: Subscription
+metadata:
+  name: operator-subscription
+  namespace: event-rbac-demo
+spec:
+  channel:
+    apiVersion: messaging.knative.dev/v1
+    kind: InMemoryChannel
+    name: operator-channel
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-receiver

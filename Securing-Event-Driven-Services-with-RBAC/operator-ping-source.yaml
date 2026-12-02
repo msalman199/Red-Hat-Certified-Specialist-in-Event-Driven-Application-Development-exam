@@ -1,0 +1,13 @@
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: operator-ping-source
+  namespace: event-rbac-demo
+spec:
+  schedule: "*/1 * * * *"
+  data: '{"message": "Hello from operator", "timestamp": "2024"}'
+  sink:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-receiver

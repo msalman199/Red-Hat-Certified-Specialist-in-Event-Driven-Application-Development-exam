@@ -1,0 +1,686 @@
+Lab Material
+Lab 17: Securing Event-Driven Services with RBAC
+Objectives
+By the end of this lab, you will be able to:
+
+Understand the fundamentals of Role-Based Access Control (RBAC) in OpenShift
+Configure RBAC policies specifically for event-driven services and components
+Implement fine-grained access controls for Knative Serving and Eventing resources
+Create custom roles and role bindings for different user personas
+Test and verify role-based access across services and event sources
+Troubleshoot common RBAC issues in event-driven architectures
+Apply security best practices for event-driven microservices
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes and OpenShift concepts
+Familiarity with YAML configuration files
+Knowledge of event-driven architecture principles
+Experience with Knative Serving and Eventing (covered in previous labs)
+Understanding of OpenShift users, groups, and service accounts
+Basic command-line interface (CLI) skills
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines with OpenShift and all necessary tools installed. Simply click Start Lab to access your environment - no need to build your own VM or install software.
+
+Your lab environment includes:
+
+OpenShift 4.14+ cluster with admin access
+Knative Serving and Eventing operators pre-installed
+OpenShift CLI (oc) tool configured
+Sample applications and event sources ready for deployment
+Task 1: Configure RBAC Policies for Event-Driven Services
+Subtask 1.1: Understanding RBAC Components in Event-Driven Context
+First, let's explore the existing RBAC structure and understand how it applies to event-driven services.
+
+Login to your OpenShift cluster and verify your admin access:
+oc login -u admin -p admin
+oc whoami
+oc auth can-i '*' '*' --all-namespaces
+Examine existing RBAC resources related to Knative:
+# List cluster roles related to Knative
+oc get clusterroles | grep knative
+
+# Examine Knative Serving cluster roles
+oc describe clusterrole knative-serving-admin
+oc describe clusterrole knative-serving-core
+
+# Examine Knative Eventing cluster roles
+oc describe clusterrole knative-eventing-admin
+oc describe clusterrole knative-eventing-core
+Create a dedicated namespace for our event-driven RBAC demo:
+oc new-project event-rbac-demo
+oc project event-rbac-demo
+Subtask 1.2: Creating User Personas and Service Accounts
+We'll create different user personas to demonstrate various access levels:
+
+Create service accounts for different roles:
+# Developer service account - can deploy services
+oc create serviceaccount event-developer
+
+# Operator service account - can manage event sources
+oc create serviceaccount event-operator
+
+# Viewer service account - read-only access
+oc create serviceaccount event-viewer
+Create a custom ClusterRole for event-driven service developers:
+cat << 'EOF' > event-developer-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: event-developer
+rules:
+# Knative Serving permissions
+- apiGroups: ["serving.knative.dev"]
+  resources: ["services", "configurations", "revisions", "routes"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+# Basic Kubernetes resources
+- apiGroups: [""]
+  resources: ["pods", "services", "configmaps", "secrets"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+# Limited eventing permissions (no event sources)
+- apiGroups: ["eventing.knative.dev"]
+  resources: ["triggers", "subscriptions"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+EOF
+
+oc apply -f event-developer-role.yaml
+Create a custom ClusterRole for event operators:
+cat << 'EOF' > event-operator-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: event-operator
+rules:
+# Full Knative Eventing permissions
+- apiGroups: ["eventing.knative.dev"]
+  resources: ["*"]
+  verbs: ["*"]
+# Event sources permissions
+- apiGroups: ["sources.knative.dev"]
+  resources: ["*"]
+  verbs: ["*"]
+# Messaging permissions
+- apiGroups: ["messaging.knative.dev"]
+  resources: ["*"]
+  verbs: ["*"]
+# Basic Kubernetes resources
+- apiGroups: [""]
+  resources: ["pods", "services", "configmaps", "secrets", "events"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch"]
+EOF
+
+oc apply -f event-operator-role.yaml
+Create a viewer role for read-only access:
+cat << 'EOF' > event-viewer-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: event-viewer
+rules:
+# Read-only access to all event-driven resources
+- apiGroups: ["serving.knative.dev", "eventing.knative.dev", "sources.knative.dev", "messaging.knative.dev"]
+  resources: ["*"]
+  verbs: ["get", "list", "watch"]
+# Read-only access to basic Kubernetes resources
+- apiGroups: [""]
+  resources: ["pods", "services", "configmaps", "events"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch"]
+EOF
+
+oc apply -f event-viewer-role.yaml
+Subtask 1.3: Binding Roles to Service Accounts
+Now let's bind our custom roles to the service accounts:
+
+Create RoleBindings for namespace-specific permissions:
+cat << 'EOF' > rbac-bindings.yaml
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: event-developer-binding
+  namespace: event-rbac-demo
+subjects:
+- kind: ServiceAccount
+  name: event-developer
+  namespace: event-rbac-demo
+roleRef:
+  kind: ClusterRole
+  name: event-developer
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: event-operator-binding
+  namespace: event-rbac-demo
+subjects:
+- kind: ServiceAccount
+  name: event-operator
+  namespace: event-rbac-demo
+roleRef:
+  kind: ClusterRole
+  name: event-operator
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: event-viewer-binding
+  namespace: event-rbac-demo
+subjects:
+- kind: ServiceAccount
+  name: event-viewer
+  namespace: event-rbac-demo
+roleRef:
+  kind: ClusterRole
+  name: event-viewer
+  apiGroup: rbac.authorization.k8s.io
+EOF
+
+oc apply -f rbac-bindings.yaml
+Verify the role bindings were created successfully:
+oc get rolebindings
+oc describe rolebinding event-developer-binding
+Subtask 1.4: Creating Sample Event-Driven Applications
+Let's create some sample applications to test our RBAC policies:
+
+Create a simple Knative Service that will receive events:
+cat << 'EOF' > event-receiver-service.yaml
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: event-receiver
+  namespace: event-rbac-demo
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        env:
+        - name: TARGET
+          value: "Event Receiver"
+        ports:
+        - containerPort: 8080
+EOF
+
+oc apply -f event-receiver-service.yaml
+Create a Broker for event routing:
+cat << 'EOF' > event-broker.yaml
+apiVersion: eventing.knative.dev/v1
+kind: Broker
+metadata:
+  name: demo-broker
+  namespace: event-rbac-demo
+spec:
+  config:
+    apiVersion: v1
+    kind: ConfigMap
+    name: config-br-default-channel
+    namespace: knative-eventing
+EOF
+
+oc apply -f event-broker.yaml
+Create a Trigger to route events to our service:
+cat << 'EOF' > event-trigger.yaml
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: demo-trigger
+  namespace: event-rbac-demo
+spec:
+  broker: demo-broker
+  filter:
+    attributes:
+      type: demo.event
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-receiver
+EOF
+
+oc apply -f event-trigger.yaml
+Task 2: Test and Verify Role-Based Access Across Services and Event Sources
+Subtask 2.1: Testing Developer Access
+Let's test what the event-developer service account can and cannot do:
+
+Get the service account token for authentication:
+# Create a token for the event-developer service account
+oc create token event-developer --duration=3600s > developer-token.txt
+DEVELOPER_TOKEN=$(cat developer-token.txt)
+Test developer permissions using the service account token:
+# Test if developer can list Knative services (should work)
+oc auth can-i get services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-demo
+
+# Test if developer can create Knative services (should work)
+oc auth can-i create services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-demo
+
+# Test if developer can create event sources (should fail)
+oc auth can-i create pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-demo
+
+# Test if developer can create brokers (should fail)
+oc auth can-i create brokers.eventing.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-demo
+Simulate developer actions by impersonating the service account:
+# Try to create a new Knative service as developer (should succeed)
+cat << 'EOF' > developer-test-service.yaml
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: developer-test
+  namespace: event-rbac-demo
+spec:
+  template:
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        env:
+        - name: TARGET
+          value: "Developer Test"
+EOF
+
+oc apply -f developer-test-service.yaml --as=system:serviceaccount:event-rbac-demo:event-developer
+Try to create an event source as developer (should fail):
+cat << 'EOF' > developer-test-source.yaml
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: developer-ping-source
+  namespace: event-rbac-demo
+spec:
+  schedule: "*/2 * * * *"
+  data: '{"message": "Hello from developer"}'
+  sink:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-receiver
+EOF
+
+# This should fail with permission denied
+oc apply -f developer-test-source.yaml --as=system:serviceaccount:event-rbac-demo:event-developer
+Subtask 2.2: Testing Operator Access
+Now let's test the event-operator service account permissions:
+
+Get the operator service account token:
+oc create token event-operator --duration=3600s > operator-token.txt
+OPERATOR_TOKEN=$(cat operator-token.txt)
+Test operator permissions:
+# Test if operator can create event sources (should work)
+oc auth can-i create pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:event-operator -n event-rbac-demo
+
+# Test if operator can create brokers (should work)
+oc auth can-i create brokers.eventing.knative.dev --as=system:serviceaccount:event-rbac-demo:event-operator -n event-rbac-demo
+
+# Test if operator can create Knative services (should fail - not in their role)
+oc auth can-i create services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-operator -n event-rbac-demo
+Create event sources as operator:
+# Create a PingSource as operator (should succeed)
+cat << 'EOF' > operator-ping-source.yaml
+apiVersion: sources.knative.dev/v1
+kind: PingSource
+metadata:
+  name: operator-ping-source
+  namespace: event-rbac-demo
+spec:
+  schedule: "*/1 * * * *"
+  data: '{"message": "Hello from operator", "timestamp": "2024"}'
+  sink:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-receiver
+EOF
+
+oc apply -f operator-ping-source.yaml --as=system:serviceaccount:event-rbac-demo:event-operator
+Create a Channel and Subscription as operator:
+cat << 'EOF' > operator-channel-subscription.yaml
+---
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: operator-channel
+  namespace: event-rbac-demo
+---
+apiVersion: messaging.knative.dev/v1
+kind: Subscription
+metadata:
+  name: operator-subscription
+  namespace: event-rbac-demo
+spec:
+  channel:
+    apiVersion: messaging.knative.dev/v1
+    kind: InMemoryChannel
+    name: operator-channel
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-receiver
+EOF
+
+oc apply -f operator-channel-subscription.yaml --as=system:serviceaccount:event-rbac-demo:event-operator
+Subtask 2.3: Testing Viewer Access
+Let's verify that the viewer account has read-only access:
+
+Test viewer permissions:
+# Test if viewer can list resources (should work)
+oc auth can-i get services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo
+
+oc auth can-i get pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo
+
+# Test if viewer can create resources (should fail)
+oc auth can-i create services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo
+
+oc auth can-i delete pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo
+Verify viewer can read resources:
+# List Knative services as viewer (should work)
+oc get services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo
+
+# List event sources as viewer (should work)
+oc get pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo
+
+# Try to delete a resource as viewer (should fail)
+oc delete service developer-test --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo
+Subtask 2.4: Advanced RBAC Testing with Cross-Namespace Access
+Let's test cross-namespace access controls:
+
+Create another namespace and test access:
+oc new-project event-rbac-test
+Test if service accounts can access resources in other namespaces:
+# Try to list services in the new namespace as developer (should fail - no role binding)
+oc get services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-test
+
+# Create a cluster-wide role binding for demonstration
+oc create clusterrolebinding event-developer-cluster --clusterrole=event-developer --serviceaccount=event-rbac-demo:event-developer
+
+# Now test again (should work)
+oc get services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-test
+Subtask 2.5: Monitoring and Auditing RBAC Events
+Let's set up monitoring for RBAC events:
+
+Check RBAC-related events:
+# Look for RBAC-related events
+oc get events --field-selector reason=Forbidden -n event-rbac-demo
+
+# Check audit logs for authentication events (if available)
+oc adm node-logs --role=master --path=audit/audit.log | grep -i rbac | tail -10
+Create a script to test all permissions:
+cat << 'EOF' > test-rbac-permissions.sh
+#!/bin/bash
+
+echo "=== Testing Event Developer Permissions ==="
+echo "Can create Knative services:"
+oc auth can-i create services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-demo
+
+echo "Can create event sources:"
+oc auth can-i create pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-demo
+
+echo "=== Testing Event Operator Permissions ==="
+echo "Can create event sources:"
+oc auth can-i create pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:event-operator -n event-rbac-demo
+
+echo "Can create brokers:"
+oc auth can-i create brokers.eventing.knative.dev --as=system:serviceaccount:event-rbac-demo:event-operator -n event-rbac-demo
+
+echo "Can create Knative services:"
+oc auth can-i create services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-operator -n event-rbac-demo
+
+echo "=== Testing Event Viewer Permissions ==="
+echo "Can view Knative services:"
+oc auth can-i get services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo
+
+echo "Can delete resources:"
+oc auth can-i delete services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo
+EOF
+
+chmod +x test-rbac-permissions.sh
+./test-rbac-permissions.sh
+Subtask 2.6: Implementing Fine-Grained Resource Access
+Let's implement more specific resource-level access controls:
+
+Create a role for specific event types:
+cat << 'EOF' > event-type-specific-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: event-rbac-demo
+  name: ping-source-manager
+rules:
+- apiGroups: ["sources.knative.dev"]
+  resources: ["pingsources"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+- apiGroups: ["sources.knative.dev"]
+  resources: ["pingsources/status"]
+  verbs: ["get", "update", "patch"]
+# Deny access to other event sources
+- apiGroups: ["sources.knative.dev"]
+  resources: ["kafkasources", "containersources"]
+  verbs: ["*"]
+  resourceNames: []
+EOF
+
+oc apply -f event-type-specific-role.yaml
+Create a service account for this specific role:
+oc create serviceaccount ping-source-manager
+
+cat << 'EOF' > ping-source-manager-binding.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ping-source-manager-binding
+  namespace: event-rbac-demo
+subjects:
+- kind: ServiceAccount
+  name: ping-source-manager
+  namespace: event-rbac-demo
+roleRef:
+  kind: Role
+  name: ping-source-manager
+  apiGroup: rbac.authorization.k8s.io
+EOF
+
+oc apply -f ping-source-manager-binding.yaml
+Test the specific permissions:
+# Should work - PingSource management
+oc auth can-i create pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:ping-source-manager -n event-rbac-demo
+
+# Should fail - other event source types
+oc auth can-i create containersources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:ping-source-manager -n event-rbac-demo
+Troubleshooting Common RBAC Issues
+Issue 1: Permission Denied Errors
+Problem: Service account cannot perform expected actions.
+
+Solution:
+
+# Check if the role binding exists
+oc get rolebindings | grep your-service-account
+
+# Verify the role has the necessary permissions
+oc describe clusterrole your-role-name
+
+# Check what permissions the service account actually has
+oc auth can-i --list --as=system:serviceaccount:namespace:service-account-name
+Issue 2: Cross-Namespace Access Issues
+Problem: Service account cannot access resources in other namespaces.
+
+Solution:
+
+# Use ClusterRoleBinding instead of RoleBinding for cluster-wide access
+oc create clusterrolebinding your-binding --clusterrole=your-role --serviceaccount=namespace:service-account
+Issue 3: Event Source Creation Failures
+Problem: Cannot create event sources despite having permissions.
+
+Solution:
+
+# Check if the event source CRDs are installed
+oc get crd | grep sources.knative.dev
+
+# Verify the Knative Eventing operator is running
+oc get pods -n knative-eventing
+
+# Check for any validation webhook issues
+oc get validatingwebhookconfigurations | grep knative
+Security Best Practices
+1. Principle of Least Privilege
+Always grant the minimum permissions necessary:
+
+# Good: Specific permissions
+rules:
+- apiGroups: ["serving.knative.dev"]
+  resources: ["services"]
+  verbs: ["get", "list", "create"]
+
+# Bad: Overly broad permissions
+rules:
+- apiGroups: ["*"]
+  resources: ["*"]
+  verbs: ["*"]
+2. Regular Permission Audits
+Create a script to regularly audit permissions:
+
+cat << 'EOF' > audit-rbac.sh
+#!/bin/bash
+echo "=== RBAC Audit Report ==="
+echo "Service Accounts in event-rbac-demo:"
+oc get serviceaccounts -n event-rbac-demo
+
+echo -e "\nRole Bindings:"
+oc get rolebindings -n event-rbac-demo
+
+echo -e "\nCluster Role Bindings (filtered):"
+oc get clusterrolebindings | grep event-rbac-demo
+
+echo -e "\nUnused Service Accounts (no role bindings):"
+# Add logic to find unused service accounts
+EOF
+
+chmod +x audit-rbac.sh
+3. Namespace Isolation
+Ensure proper namespace isolation:
+
+# Create network policies to isolate namespaces
+cat << 'EOF' > namespace-isolation.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-cross-namespace
+  namespace: event-rbac-demo
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: event-rbac-demo
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: event-rbac-demo
+EOF
+
+oc apply -f namespace-isolation.yaml
+Verification and Testing
+Let's run a comprehensive test to verify everything is working:
+
+Final verification script:
+cat << 'EOF' > final-verification.sh
+#!/bin/bash
+
+echo "=== Final RBAC Verification ==="
+
+# Test 1: Developer can create services but not event sources
+echo "Test 1: Developer permissions"
+if oc auth can-i create services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-demo; then
+    echo "✓ Developer can create Knative services"
+else
+    echo "✗ Developer cannot create Knative services"
+fi
+
+if ! oc auth can-i create pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:event-developer -n event-rbac-demo; then
+    echo "✓ Developer correctly denied event source creation"
+else
+    echo "✗ Developer incorrectly allowed event source creation"
+fi
+
+# Test 2: Operator can create event sources
+echo -e "\nTest 2: Operator permissions"
+if oc auth can-i create pingsources.sources.knative.dev --as=system:serviceaccount:event-rbac-demo:event-operator -n event-rbac-demo; then
+    echo "✓ Operator can create event sources"
+else
+    echo "✗ Operator cannot create event sources"
+fi
+
+# Test 3: Viewer has read-only access
+echo -e "\nTest 3: Viewer permissions"
+if oc auth can-i get services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo; then
+    echo "✓ Viewer can read Knative services"
+else
+    echo "✗ Viewer cannot read Knative services"
+fi
+
+if ! oc auth can-i delete services.serving.knative.dev --as=system:serviceaccount:event-rbac-demo:event-viewer -n event-rbac-demo; then
+    echo "✓ Viewer correctly denied delete permissions"
+else
+    echo "✗ Viewer incorrectly allowed delete permissions"
+fi
+
+# Test 4: Check if resources were created successfully
+echo -e "\nTest 4: Resource verification"
+echo "Knative Services:"
+oc get services.serving.knative.dev -n event-rbac-demo
+
+echo -e "\nEvent Sources:"
+oc get pingsources.sources.knative.dev -n event-rbac-demo
+
+echo -e "\nBrokers:"
+oc get brokers.eventing.knative.dev -n event-rbac-demo
+
+echo -e "\nTriggers:"
+oc get triggers.eventing.knative.dev -n event-rbac-demo
+
+echo -e "\n=== Verification Complete ==="
+EOF
+
+chmod +x final-verification.sh
+./final-verification.sh
+Clean up test resources (optional):
+# Remove test resources
+oc delete project event-rbac-test
+oc delete clusterrolebinding event-developer-cluster
+
+# Keep the main demo namespace for further exploration
+# oc delete project event-rbac-demo
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Implemented RBAC for Event-Driven Services: You created custom roles specifically designed for event-driven architectures, including roles for developers, operators, and viewers with appropriate permissions for Knative Serving and Eventing resources.
+
+Configured Fine-Grained Access Controls: You learned how to create specific permissions for different types of event sources, services, and messaging components, ensuring that users only have access to the resources they need for their roles.
+
+Tested Cross-Service Security: You verified that RBAC policies work correctly across different event-driven components, including Knative Services, Brokers, Triggers, and various event sources like PingSource.
+
+Applied Security Best Practices: You implemented the principle of least privilege, created audit mechanisms, and established proper namespace isolation to enhance the security posture of your event-driven applications.
+
+Troubleshot Common Issues: You learned how to diagnose and resolve common RBAC problems in event-driven environments, including permission denied errors and cross-namespace access issues.
+
+This knowledge is crucial for production deployments where multiple teams need different levels of access to event-driven services. Proper RBAC implementation ensures that your event-driven architecture remains secure while enabling teams to work efficiently within their designated boundaries.
+
+The skills you've developed in this lab directly apply to the Red Hat Certified Specialist in Event-Driven Application Development exam and real-world scenarios where security and access control are paramount in cloud-native, event-driven systems.
+
+Remember to regularly audit your RBAC policies, follow the principle of least privilege, and keep your access controls updated as your event-driven architecture evolves.

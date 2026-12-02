@@ -1,0 +1,13 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ping-source-manager-binding
+  namespace: event-rbac-demo
+subjects:
+- kind: ServiceAccount
+  name: ping-source-manager
+  namespace: event-rbac-demo
+roleRef:
+  kind: Role
+  name: ping-source-manager
+  apiGroup: rbac.authorization.k8s.io

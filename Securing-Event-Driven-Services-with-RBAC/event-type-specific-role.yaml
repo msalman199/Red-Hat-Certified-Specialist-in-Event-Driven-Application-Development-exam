@@ -1,0 +1,17 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: event-rbac-demo
+  name: ping-source-manager
+rules:
+- apiGroups: ["sources.knative.dev"]
+  resources: ["pingsources"]
+  verbs: ["get", "list", "create", "update", "patch", "delete"]
+- apiGroups: ["sources.knative.dev"]
+  resources: ["pingsources/status"]
+  verbs: ["get", "update", "patch"]
+# Deny access to other event sources
+- apiGroups: ["sources.knative.dev"]
+  resources: ["kafkasources", "containersources"]
+  verbs: ["*"]
+  resourceNames: []
