@@ -1,0 +1,809 @@
+Lab 11: Consuming and Producing Events with HTTP/Webhooks
+Objectives
+By the end of this lab, students will be able to:
+
+Set up and configure HTTP webhooks for consuming events from external systems
+Implement HTTP endpoints for producing events in event-driven applications
+Configure webhook security using HMAC signature validation
+Test and debug webhook implementations end-to-end using curl
+Build a complete event-driven system that connects a producer service to multiple webhook consumers
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of HTTP protocols and REST APIs
+Familiarity with JSON data format
+Basic knowledge of Linux command line operations
+Understanding of event-driven architecture concepts
+Experience with Python
+Basic networking concepts (ports, URLs, HTTP methods)
+Environment Setup
+This lab assumes an Ubuntu 22.04 LTS machine (such as the pre-configured Al Nafi cloud machine) with Python 3.10+ and pip already installed. Install the required Python packages before starting:
+
+pip3 install flask requests
+Verify the installation:
+
+python3 -c "import flask, requests; print('flask:', flask.__version__); print('requests:', requests.__version__)"
+You should see version numbers printed with no import errors. You will run three services simultaneously (two consumers on ports 5000/5001 and one producer on port 5002), so you will need at least four terminal sessions: one per service plus one for running test commands.
+
+Task 1: Set up HTTP Webhook Consumers
+Subtask 1.1: Create a Basic Webhook Receiver
+Create the project directory structure:
+mkdir -p ~/webhook-lab/consumer
+cd ~/webhook-lab/consumer
+Create the basic webhook receiver. Create a file named webhook_receiver.py:
+#!/usr/bin/env python3
+import json
+import logging
+from datetime import datetime
+from flask import Flask, request, jsonify
+import hashlib
+import hmac
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+app = Flask(__name__)
+
+WEBHOOK_SECRET = "my-webhook-secret-key"
+
+received_events = []
+
+def verify_signature(payload, signature, secret):
+    """Verify webhook signature for security"""
+    if not signature:
+        return False
+
+    expected_signature = 'sha256=' + hmac.new(
+        secret.encode('utf-8'),
+        payload,
+        hashlib.sha256
+    ).hexdigest()
+
+    return hmac.compare_digest(expected_signature, signature)
+
+@app.route('/webhook/events', methods=['POST'])
+def receive_webhook():
+    """Main webhook endpoint for receiving events"""
+    try:
+        payload = request.get_data()
+        signature = request.headers.get('X-Hub-Signature-256')
+
+        if signature and not verify_signature(payload, signature, WEBHOOK_SECRET):
+            logger.warning("Invalid webhook signature")
+            return jsonify({"error": "Invalid signature"}), 401
+
+        event_data = request.get_json()
+
+        if not event_data:
+            return jsonify({"error": "No JSON payload"}), 400
+
+        event_data['received_at'] = datetime.now().isoformat()
+        event_data['source_ip'] = request.remote_addr
+
+        received_events.append(event_data)
+
+        logger.info(f"Received event: {event_data.get('event_type', 'unknown')} from {event_data.get('source', 'unknown')}")
+
+        process_event(event_data)
+
+        return jsonify({
+            "status": "success",
+            "message": "Event received and processed",
+            "event_id": len(received_events)
+        }), 200
+
+    except Exception as e:
+        logger.error(f"Error processing webhook: {str(e)}")
+        return jsonify({"error": "Internal server error"}), 500
+
+def process_event(event_data):
+    """Process different types of events"""
+    event_type = event_data.get('event_type', 'unknown')
+
+    if event_type == 'user_created':
+        logger.info(f"Processing user creation: {event_data.get('user_id')}")
+    elif event_type == 'order_placed':
+        logger.info(f"Processing order: {event_data.get('order_id')}")
+    elif event_type == 'payment_completed':
+        logger.info(f"Processing payment: {event_data.get('payment_id')}")
+    else:
+        logger.info(f"Processing generic event: {event_type}")
+
+@app.route('/webhook/events', methods=['GET'])
+def list_events():
+    """Endpoint to view received events"""
+    return jsonify({
+        "total_events": len(received_events),
+        "events": received_events[-10:]
+    })
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Health check endpoint"""
+    return jsonify({
+        "status": "healthy",
+        "timestamp": datetime.now().isoformat(),
+        "events_received": len(received_events)
+    })
+
+if __name__ == '__main__':
+    logger.info("Starting webhook receiver server...")
+    app.run(host='0.0.0.0', port=5000, debug=True)
+Start the webhook receiver (keep this terminal open):
+python3 webhook_receiver.py
+In a new terminal, verify the server is healthy:
+curl -X GET http://localhost:5000/health
+Deliverable / Expected result: A JSON response similar to:
+
+{"status": "healthy", "timestamp": "...", "events_received": 0}
+Subtask 1.2: Build an Advanced Webhook Consumer with Persistence and a Processing Queue
+Create the advanced consumer in the same ~/webhook-lab/consumer directory. Create advanced_webhook_consumer.py:
+#!/usr/bin/env python3
+import json
+import logging
+import threading
+import time
+from datetime import datetime
+from flask import Flask, request, jsonify
+from queue import Queue
+import sqlite3
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+app = Flask(__name__)
+
+event_queue = Queue()
+
+DB_PATH = 'webhook_events.db'
+
+def init_database():
+    """Initialize SQLite database for storing events"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            source_ip TEXT,
+            received_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            processed BOOLEAN DEFAULT FALSE,
+            processing_result TEXT
+        )
+    ''')
+
+    conn.commit()
+    conn.close()
+
+def store_event(event_data, source_ip):
+    """Store event in database"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+
+    cursor.execute('''
+        INSERT INTO events (event_type, payload, source_ip)
+        VALUES (?, ?, ?)
+    ''', (
+        event_data.get('event_type', 'unknown'),
+        json.dumps(event_data),
+        source_ip
+    ))
+
+    event_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+
+    return event_id
+
+def event_processor():
+    """Background thread for processing events"""
+    while True:
+        try:
+            if not event_queue.empty():
+                event_data = event_queue.get()
+
+                logger.info(f"Processing event: {event_data.get('event_type')}")
+
+                processing_result = process_event_by_type(event_data)
+
+                update_processing_result(event_data.get('db_id'), processing_result)
+
+                event_queue.task_done()
+            else:
+                time.sleep(1)
+
+        except Exception as e:
+            logger.error(f"Error in event processor: {str(e)}")
+
+def process_event_by_type(event_data):
+    """Process events based on their type"""
+    event_type = event_data.get('event_type')
+
+    processors = {
+        'user_created': process_user_event,
+        'order_placed': process_order_event,
+        'payment_completed': process_payment_event,
+        'inventory_updated': process_inventory_event
+    }
+
+    processor = processors.get(event_type, process_generic_event)
+    return processor(event_data)
+
+def process_user_event(event_data):
+    user_id = event_data.get('user_id')
+    logger.info(f"Processing user event for user: {user_id}")
+    time.sleep(0.1)
+    return f"User event processed successfully for user {user_id}"
+
+def process_order_event(event_data):
+    order_id = event_data.get('order_id')
+    logger.info(f"Processing order event for order: {order_id}")
+    time.sleep(0.2)
+    return f"Order event processed successfully for order {order_id}"
+
+def process_payment_event(event_data):
+    payment_id = event_data.get('payment_id')
+    logger.info(f"Processing payment event for payment: {payment_id}")
+    time.sleep(0.15)
+    return f"Payment event processed successfully for payment {payment_id}"
+
+def process_inventory_event(event_data):
+    product_id = event_data.get('product_id')
+    logger.info(f"Processing inventory event for product: {product_id}")
+    time.sleep(0.1)
+    return f"Inventory event processed successfully for product {product_id}"
+
+def process_generic_event(event_data):
+    event_type = event_data.get('event_type', 'unknown')
+    logger.info(f"Processing generic event: {event_type}")
+    return f"Generic event {event_type} processed successfully"
+
+def update_processing_result(event_id, result):
+    """Update processing result in database"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+
+    cursor.execute('''
+        UPDATE events
+        SET processed = TRUE, processing_result = ?
+        WHERE id = ?
+    ''', (result, event_id))
+
+    conn.commit()
+    conn.close()
+
+@app.route('/webhook/events', methods=['POST'])
+def receive_webhook():
+    """Enhanced webhook endpoint with filtering and queuing"""
+    try:
+        event_data = request.get_json()
+
+        if not event_data:
+            return jsonify({"error": "No JSON payload"}), 400
+
+        allowed_events = ['user_created', 'order_placed', 'payment_completed', 'inventory_updated']
+        event_type = event_data.get('event_type')
+
+        if event_type not in allowed_events:
+            logger.warning(f"Rejected event type: {event_type}")
+            return jsonify({"error": "Event type not supported"}), 400
+
+        event_id = store_event(event_data, request.remote_addr)
+        event_data['db_id'] = event_id
+
+        event_queue.put(event_data)
+
+        logger.info(f"Queued event {event_id}: {event_type}")
+
+        return jsonify({
+            "status": "success",
+            "message": "Event queued for processing",
+            "event_id": event_id
+        }), 202
+
+    except Exception as e:
+        logger.error(f"Error receiving webhook: {str(e)}")
+        return jsonify({"error": "Internal server error"}), 500
+
+@app.route('/events/stats', methods=['GET'])
+def get_stats():
+    """Get event processing statistics"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+
+    cursor.execute('SELECT COUNT(*) FROM events')
+    total_events = cursor.fetchone()[0]
+
+    cursor.execute('SELECT COUNT(*) FROM events WHERE processed = TRUE')
+    processed_events = cursor.fetchone()[0]
+
+    cursor.execute('SELECT event_type, COUNT(*) FROM events GROUP BY event_type')
+    events_by_type = dict(cursor.fetchall())
+
+    conn.close()
+
+    return jsonify({
+        "total_events": total_events,
+        "processed_events": processed_events,
+        "pending_events": total_events - processed_events,
+        "queue_size": event_queue.qsize(),
+        "events_by_type": events_by_type
+    })
+
+@app.route('/events/recent', methods=['GET'])
+def get_recent_events():
+    """Get recent events"""
+    limit = request.args.get('limit', 10, type=int)
+
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+
+    cursor.execute('''
+        SELECT id, event_type, payload, source_ip, received_at, processed, processing_result
+        FROM events
+        ORDER BY received_at DESC
+        LIMIT ?
+    ''', (limit,))
+
+    events = []
+    for row in cursor.fetchall():
+        events.append({
+            "id": row[0],
+            "event_type": row[1],
+            "payload": json.loads(row[2]),
+            "source_ip": row[3],
+            "received_at": row[4],
+            "processed": bool(row[5]),
+            "processing_result": row[6]
+        })
+
+    conn.close()
+
+    return jsonify({"events": events})
+
+if __name__ == '__main__':
+    init_database()
+
+    processor_thread = threading.Thread(target=event_processor, daemon=True)
+    processor_thread.start()
+
+    logger.info("Starting advanced webhook consumer...")
+    app.run(host='0.0.0.0', port=5001, debug=True)
+Start the advanced webhook consumer in a new terminal (this must run alongside webhook_receiver.py, which should still be running from Subtask 1.1):
+python3 advanced_webhook_consumer.py
+Test the advanced consumer in another terminal:
+# Test with an allowed event type
+curl -X POST http://localhost:5001/webhook/events \
+  -H "Content-Type: application/json" \
+  -d '{
+    "event_type": "user_created",
+    "user_id": "USER-001",
+    "username": "alice_smith",
+    "email": "alice@example.com"
+  }'
+
+# Test with a disallowed event type
+curl -X POST http://localhost:5001/webhook/events \
+  -H "Content-Type: application/json" \
+  -d '{
+    "event_type": "system_maintenance",
+    "message": "System going down for maintenance"
+  }'
+
+# Check statistics
+curl -X GET http://localhost:5001/events/stats
+
+# View recent events
+curl -X GET "http://localhost:5001/events/recent?limit=5"
+Deliverable / Expected result:
+
+The user_created request returns HTTP 202 with a JSON body containing "status": "success" and an event_id.
+The system_maintenance request returns HTTP 400 with {"error": "Event type not supported"}.
+/events/stats shows "total_events": 1, "processed_events": 1 (after a brief delay for the background processor), and "events_by_type": {"user_created": 1}.
+/events/recent?limit=5 shows the stored event with "processed": true and a non-null processing_result string.
+Task 2: Implement Event Production Using HTTP Endpoints
+Subtask 2.1: Create an Event Producer Service
+Create the producer directory:
+mkdir -p ~/webhook-lab/producer
+cd ~/webhook-lab/producer
+Create the event producer. Create event_producer.py:
+#!/usr/bin/env python3
+import json
+import logging
+import requests
+import time
+import hashlib
+import hmac
+from datetime import datetime
+from flask import Flask, request, jsonify
+from threading import Thread
+import uuid
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+app = Flask(__name__)
+
+WEBHOOK_ENDPOINTS = [
+    {
+        "name": "primary_consumer",
+        "url": "http://localhost:5000/webhook/events",
+        "secret": "my-webhook-secret-key",
+        "retry_count": 3,
+        "timeout": 10
+    },
+    {
+        "name": "secondary_consumer",
+        "url": "http://localhost:5001/webhook/events",
+        "secret": None,
+        "retry_count": 2,
+        "timeout": 5
+    }
+]
+
+EVENT_TEMPLATES = {
+    "user_created": {
+        "event_type": "user_created",
+        "user_id": None,
+        "username": None,
+        "email": None,
+        "created_at": None,
+        "source": "user_service"
+    },
+    "order_placed": {
+        "event_type": "order_placed",
+        "order_id": None,
+        "customer_id": None,
+        "amount": None,
+        "items": [],
+        "source": "order_service"
+    },
+    "payment_completed": {
+        "event_type": "payment_completed",
+        "payment_id": None,
+        "order_id": None,
+        "amount": None,
+        "payment_method": None,
+        "source": "payment_service"
+    },
+    "inventory_updated": {
+        "event_type": "inventory_updated",
+        "product_id": None,
+        "quantity": None,
+        "operation": None,
+        "source": "inventory_service"
+    }
+}
+
+def generate_signature(payload, secret):
+    """Generate HMAC signature for webhook"""
+    if not secret:
+        return None
+
+    return 'sha256=' + hmac.new(
+        secret.encode('utf-8'),
+        payload.encode('utf-8'),
+        hashlib.sha256
+    ).hexdigest()
+
+def send_webhook(endpoint, event_data):
+    """Send webhook to a specific endpoint with retry logic"""
+    payload = json.dumps(event_data)
+    headers = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'EventProducer/1.0'
+    }
+
+    if endpoint.get('secret'):
+        signature = generate_signature(payload, endpoint['secret'])
+        headers['X-Hub-Signature-256'] = signature
+
+    for attempt in range(endpoint.get('retry_count', 1)):
+        try:
+            logger.info(f"Sending event to {endpoint['name']} (attempt {attempt + 1})")
+
+            response = requests.post(
+                endpoint['url'],
+                data=payload,
+                headers=headers,
+                timeout=endpoint.get('timeout', 10)
+            )
+
+            if response.status_code in [200, 201, 202]:
+                logger.info(f"Successfully sent event to {endpoint['name']}")
+                return True
+            else:
+                logger.warning(f"Failed to send event to {endpoint['name']}: {response.status_code}")
+
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Error sending to {endpoint['name']}: {str(e)}")
+
+        if attempt < endpoint.get('retry_count', 1) - 1:
+            time.sleep(2 ** attempt)
+
+    logger.error(f"Failed to send event to {endpoint['name']} after all retries")
+    return False
+
+def broadcast_event(event_data):
+    """Send event to all configured webhook endpoints"""
+    event_data['event_id'] = str(uuid.uuid4())
+    event_data['timestamp'] = datetime.now().isoformat()
+
+    logger.info(f"Broadcasting event: {event_data.get('event_type')} (ID: {event_data['event_id']})")
+
+    threads = []
+    for endpoint in WEBHOOK_ENDPOINTS:
+        thread = Thread(target=send_webhook, args=(endpoint, event_data))
+        thread.start()
+        threads.append(thread)
+
+    for thread in threads:
+        thread.join()
+
+@app.route('/events/user/create', methods=['POST'])
+def create_user_event():
+    """Create and broadcast a user creation event"""
+    try:
+        data = request.get_json()
+
+        required_fields = ['user_id', 'username', 'email']
+        for field in required_fields:
+            if field not in data:
+                return jsonify({"error": f"Missing required field: {field}"}), 400
+
+        event_data = EVENT_TEMPLATES['user_created'].copy()
+        event_data.update({
+            'user_id': data['user_id'],
+            'username': data['username'],
+            'email': data['email'],
+            'created_at': datetime.now().isoformat()
+        })
+
+        if 'profile_data' in data:
+            event_data['profile_data'] = data['profile_data']
+
+        broadcast_event(event_data)
+
+        return jsonify({
+            "status": "success",
+            "message": "User creation event broadcasted",
+            "event_id": event_data['event_id']
+        }), 201
+
+    except Exception as e:
+        logger.error(f"Error creating user event: {str(e)}")
+        return jsonify({"error": "Internal server error"}), 500
+
+@app.route('/events/order/place', methods=['POST'])
+def create_order_event():
+    """Create and broadcast an order placement event"""
+    try:
+        data = request.get_json()
+
+        required_fields = ['order_id', 'customer_id', 'amount']
+        for field in required_fields:
+            if field not in data:
+                return jsonify({"error": f"Missing required field: {field}"}), 400
+
+        event_data = EVENT_TEMPLATES['order_placed'].copy()
+        event_data.update({
+            'order_id': data['order_id'],
+            'customer_id': data['customer_id'],
+            'amount': data['amount'],
+            'items': data.get('items', [])
+        })
+
+        broadcast_event(event_data)
+
+        return jsonify({
+            "status": "success",
+            "message": "Order placement event broadcasted",
+            "event_id": event_data['event_id']
+        }), 201
+
+    except Exception as e:
+        logger.error(f"Error creating order event: {str(e)}")
+        return jsonify({"error": "Internal server error"}), 500
+
+@app.route('/events/payment/complete', methods=['POST'])
+def create_payment_event():
+    """Create and broadcast a payment completion event"""
+    try:
+        data = request.get_json()
+
+        required_fields = ['payment_id', 'order_id', 'amount', 'payment_method']
+        for field in required_fields:
+            if field not in data:
+                return jsonify({"error": f"Missing required field: {field}"}), 400
+
+        event_data = EVENT_TEMPLATES['payment_completed'].copy()
+        event_data.update({
+            'payment_id': data['payment_id'],
+            'order_id': data['order_id'],
+            'amount': data['amount'],
+            'payment_method': data['payment_method']
+        })
+
+        broadcast_event(event_data)
+
+        return jsonify({
+            "status": "success",
+            "message": "Payment completion event broadcasted",
+            "event_id": event_data['event_id']
+        }), 201
+
+    except Exception as e:
+        logger.error(f"Error creating payment event: {str(e)}")
+        return jsonify({"error": "Internal server error"}), 500
+
+@app.route('/events/inventory/update', methods=['POST'])
+def create_inventory_event():
+    """Create and broadcast an inventory update event"""
+    try:
+        data = request.get_json()
+
+        required_fields = ['product_id', 'quantity', 'operation']
+        for field in required_fields:
+            if field not in data:
+                return jsonify({"error": f"Missing required field: {field}"}), 400
+
+        if data['operation'] not in ['increase', 'decrease']:
+            return jsonify({"error": "Operation must be 'increase' or 'decrease'"}), 400
+
+        event_data = EVENT_TEMPLATES['inventory_updated'].copy()
+        event_data.update({
+            'product_id': data['product_id'],
+            'quantity': data['quantity'],
+            'operation': data['operation']
+        })
+
+        broadcast_event(event_data)
+
+        return jsonify({
+            "status": "success",
+            "message": "Inventory update event broadcasted",
+            "event_id": event_data['event_id']
+        }), 201
+
+    except Exception as e:
+        logger.error(f"Error creating inventory event: {str(e)}")
+        return jsonify({"error": "Internal server error"}), 500
+
+@app.route('/config/endpoints', methods=['GET'])
+def get_endpoints():
+    """Get configured webhook endpoints"""
+    endpoints_info = []
+    for endpoint in WEBHOOK_ENDPOINTS:
+        endpoints_info.append({
+            "name": endpoint['name'],
+            "url": endpoint['url'],
+            "has_secret": bool(endpoint.get('secret')),
+            "retry_count": endpoint.get('retry_count', 1),
+            "timeout": endpoint.get('timeout', 10)
+        })
+
+    return jsonify({"endpoints": endpoints_info})
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Health check endpoint"""
+    return jsonify({
+        "status": "healthy",
+        "timestamp": datetime.now().isoformat(),
+        "configured_endpoints": len(WEBHOOK_ENDPOINTS)
+    })
+
+if __name__ == '__main__':
+    logger.info("Starting event producer service...")
+    app.run(host='0.0.0.0', port=5002, debug=True)
+Install requests if not already installed (it was included in the Prerequisites setup, but confirm it here):
+pip3 install requests
+Start the event producer in a new terminal. By this point you should have three terminals running services: webhook_receiver.py (port 5000), advanced_webhook_consumer.py (port 5001), and now:
+python3 event_producer.py
+Deliverable / Expected result: Confirm the producer is healthy:
+
+curl -X GET http://localhost:5002/health
+Expected response:
+
+{"status": "healthy", "timestamp": "...", "configured_endpoints": 2}
+Subtask 2.2: Test Event Production and the End-to-End Flow
+Test each event-producing endpoint in a new terminal:
+# Test user creation event
+curl -X POST http://localhost:5002/events/user/create \
+  -H "Content-Type: application/json" \
+  -d '{
+    "user_id": "USER-123",
+    "username": "john_doe",
+    "email": "john@example.com",
+    "profile_data": {
+      "first_name": "John",
+      "last_name": "Doe",
+      "age": 30
+    }
+  }'
+
+# Test order placement event
+curl -X POST http://localhost:5002/events/order/place \
+  -H "Content-Type: application/json" \
+  -d '{
+    "order_id": "ORD-456",
+    "customer_id": "USER-123",
+    "amount": 149.99,
+    "items": [
+      {"product_id": "PROD-1", "quantity": 2}
+    ]
+  }'
+
+# Test payment completion event
+curl -X POST http://localhost:5002/events/payment/complete \
+  -H "Content-Type: application/json" \
+  -d '{
+    "payment_id": "PAY-789",
+    "order_id": "ORD-456",
+    "amount": 149.99,
+    "payment_method": "credit_card"
+  }'
+
+# Test inventory update event
+curl -X POST http://localhost:5002/events/inventory/update \
+  -H "Content-Type: application/json" \
+  -d '{
+    "product_id": "PROD-1",
+    "quantity": 2,
+    "operation": "decrease"
+  }'
+Each request should return HTTP 201 with a JSON body similar to:
+
+{"status": "success", "message": "Order placement event broadcasted", "event_id": "a1b2c3d4-..."}
+Test validation errors to confirm the producer rejects bad input:
+# Missing required field (no amount)
+curl -X POST http://localhost:5002/events/order/place \
+  -H "Content-Type: application/json" \
+  -d '{
+    "order_id": "ORD-999",
+    "customer_id": "USER-123"
+  }'
+
+# Invalid operation value
+curl -X POST http://localhost:5002/events/inventory/update \
+  -H "Content-Type: application/json" \
+  -d '{
+    "product_id": "PROD-2",
+    "quantity": 5,
+    "operation": "multiply"
+  }'
+Both requests should return HTTP 400 with an "error" message describing the problem.
+
+Run the full end-to-end integration test. This verifies that a single event travels all the way from the producer, through the network, into both consumers, and is visible in their respective stores.
+# Step 1: Send a payment event from the producer
+curl -X POST http://localhost:5002/events/payment/complete \
+  -H "Content-Type: application/json" \
+  -d '{
+    "payment_id": "PAY-END2END-001",
+    "order_id": "ORD-END2END-001",
+    "amount": 249.50,
+    "payment_method": "paypal"
+  }'
+
+# Step 2: Confirm the primary consumer (webhook_receiver.py, port 5000) received it
+curl -X GET http://localhost:5000/webhook/events
+
+# Step 3: Confirm the secondary consumer (advanced_webhook_consumer.py, port 5001)
+# received, queued, and processed it
+sleep 2
+curl -X GET http://localhost:5001/events/stats
+curl -X GET "http://localhost:5001/events/recent?limit=1"
+Deliverable / Expected result:
+
+Step 1 returns HTTP 201 with an event_id.
+Step 2's response includes an event in the events array with "payment_id": "PAY-END2END-001", "event_type": "payment_completed", and a populated received_at timestamp, confirming the primary consumer's signature-verified path worked.
+Step 3's /events/stats output shows "total_events" and "processed_events" incremented by 1 compared to before the test, and /events/recent?limit=1 shows the most recent event with "event_type": "payment_completed", "processed": true, and a processing_result string containing "PAY-END2END-001".
+Together these three checks confirm the complete workflow: producer sends event -> both consumers receive it -> the advanced consumer's background thread processes it -> results are visible via query endpoints on both consumers.
+Expected Outcomes
+A running three-service system (two webhook consumers and one event producer) that communicates entirely over HTTP using JSON payloads
+Verified HMAC-based signature validation protecting the primary webhook consumer from unsigned or forged requests
+A demonstrated, tested end-to-end event flow from a producer HTTP endpoint through broadcast delivery to persisted, queried consumer state
+Conclusion
+In this lab, you built a complete HTTP/webhook-based event-driven system consisting of two independent webhook consumers and a producer service capable of broadcasting typed events to both of them concurrently. You implemented and tested HMAC signature verification for securing webhook payloads, built a SQLite-backed consumer with a background processing queue and statistics endpoints, and validated the entire pipeline with an end-to-end integration test that traced a single event from the producer's HTTP endpoint through delivery, storage, and asynchronous processing on the consumer side. This exercise reinforced the core mechanics of webhook-based event communication: payload signing, retry-with-backoff delivery, event filtering, and the eventual-consistency nature of asynchronous consumers. From here, you could extend the system by adding persistent retry queues for failed deliveries, introducing event schema validation, or replacing the in-process queue with a message broker such as Redis or RabbitMQ for greater durability.
