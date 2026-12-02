@@ -1,0 +1,20 @@
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: user-events-channel
+  namespace: default
+spec: {}
+---
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: order-events-channel
+  namespace: default
+spec: {}
+---
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: processed-events-channel
+  namespace: default
+spec: {}

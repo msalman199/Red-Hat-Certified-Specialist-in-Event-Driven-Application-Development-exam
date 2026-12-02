@@ -1,0 +1,21 @@
+apiVersion: sources.knative.dev/v1beta1
+kind: KafkaSource
+metadata:
+  name: optimized-user-events-source
+  namespace: default
+spec:
+  consumerGroup: knative-optimized-group
+  bootstrapServers:
+    - my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+  topics:
+    - user-events
+  consumers: 3
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default
+  config:
+    session.timeout.ms: "30000"
+    max.poll.records: "500"
+    fetch.min.bytes: "1024"

@@ -1,0 +1,33 @@
+apiVersion: sources.knative.dev/v1beta1
+kind: KafkaSource
+metadata:
+  name: user-events-source
+  namespace: default
+spec:
+  consumerGroup: knative-group
+  bootstrapServers:
+    - my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+  topics:
+    - user-events
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default
+---
+apiVersion: sources.knative.dev/v1beta1
+kind: KafkaSource
+metadata:
+  name: order-events-source
+  namespace: default
+spec:
+  consumerGroup: knative-order-group
+  bootstrapServers:
+    - my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+  topics:
+    - order-events
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default

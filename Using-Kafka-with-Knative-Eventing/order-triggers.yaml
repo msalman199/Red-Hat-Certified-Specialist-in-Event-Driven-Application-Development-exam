@@ -1,0 +1,33 @@
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-created-trigger
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: order.created
+      source: kafka.order-events
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: order-event-processor
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-updated-trigger
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: order.updated
+      source: kafka.order-events
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: order-event-processor

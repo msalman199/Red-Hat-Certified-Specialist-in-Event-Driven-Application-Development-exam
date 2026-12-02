@@ -1,0 +1,33 @@
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: user-signup-trigger
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: user.signup
+      source: kafka.user-events
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: user-event-processor
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: user-login-trigger
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: user.login
+      source: kafka.user-events
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: user-event-processor

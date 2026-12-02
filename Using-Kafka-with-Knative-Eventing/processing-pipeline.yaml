@@ -1,0 +1,31 @@
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: transform-user-events
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: user.signup
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-transformer
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: process-transformed-events
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: event.transformed
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: user-event-processor

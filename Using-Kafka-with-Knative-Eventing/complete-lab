@@ -1,0 +1,767 @@
+Lab 12: Using Kafka with Knative Eventing
+Objectives
+By the end of this lab, you will be able to:
+
+Install and configure Apache Kafka in a Kubernetes environment
+Set up Knative Eventing components including channels, triggers, and brokers
+Configure Kafka as an event source for Knative Eventing
+Create event-driven applications that consume Kafka messages through Knative
+Route events from Kafka topics to Knative services using channels and triggers
+Implement event filtering and routing patterns in serverless architectures
+Troubleshoot common integration issues between Kafka and Knative
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes concepts (pods, services, deployments)
+Familiarity with Apache Kafka fundamentals (topics, producers, consumers)
+Knowledge of YAML configuration files
+Experience with command-line interfaces
+Understanding of event-driven architecture concepts
+Basic knowledge of serverless computing principles
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides pre-configured Linux-based cloud machines with all necessary tools installed. Simply click Start Lab to access your environment - no need to build your own VM or install software.
+
+Your lab environment includes:
+
+Kubernetes cluster (v1.28+)
+kubectl CLI tool
+Docker runtime
+Text editor (nano/vim)
+All required networking configurations
+Task 1: Set up Kafka as an Event Source for Knative
+Subtask 1.1: Install Knative Serving and Eventing
+First, we'll install the core Knative components that will handle our serverless functions and event routing.
+
+Install Knative Serving CRDs and Core Components
+# Install Knative Serving CRDs
+kubectl apply -f https://github.com/knative/serving/releases/download/knative-v1.12.0/serving-crds.yaml
+
+# Install Knative Serving core components
+kubectl apply -f https://github.com/knative/serving/releases/download/knative-v1.12.0/serving-core.yaml
+
+# Verify Knative Serving installation
+kubectl get pods -n knative-serving
+Install Knative Eventing Components
+# Install Knative Eventing CRDs
+kubectl apply -f https://github.com/knative/eventing/releases/download/knative-v1.12.0/eventing-crds.yaml
+
+# Install Knative Eventing core components
+kubectl apply -f https://github.com/knative/eventing/releases/download/knative-v1.12.0/eventing-core.yaml
+
+# Verify Knative Eventing installation
+kubectl get pods -n knative-eventing
+Install Networking Layer (Kourier)
+# Install Kourier networking layer
+kubectl apply -f https://github.com/knative/net-kourier/releases/download/knative-v1.12.0/kourier.yaml
+
+# Configure Knative to use Kourier
+kubectl patch configmap/config-network \
+  --namespace knative-serving \
+  --type merge \
+  --patch '{"data":{"ingress-class":"kourier.ingress.networking.knative.dev"}}'
+Subtask 1.2: Deploy Apache Kafka
+Now we'll deploy Kafka using the Strimzi operator, which provides a Kubernetes-native way to run Kafka.
+
+Install Strimzi Kafka Operator
+# Create namespace for Kafka
+kubectl create namespace kafka
+
+# Install Strimzi operator
+kubectl create -f 'https://strimzi.io/install/latest?namespace=kafka' -n kafka
+
+# Wait for operator to be ready
+kubectl wait --for=condition=Ready pod -l name=strimzi-cluster-operator -n kafka --timeout=300s
+Deploy Kafka Cluster
+Create a Kafka cluster configuration file:
+
+cat > kafka-cluster.yaml << 'EOF'
+apiVersion: kafka.strimzi.io/v1beta2
+kind: Kafka
+metadata:
+  name: my-cluster
+  namespace: kafka
+spec:
+  kafka:
+    version: 3.6.0
+    replicas: 1
+    listeners:
+      - name: plain
+        port: 9092
+        type: internal
+        tls: false
+      - name: tls
+        port: 9093
+        type: internal
+        tls: true
+    config:
+      offsets.topic.replication.factor: 1
+      transaction.state.log.replication.factor: 1
+      transaction.state.log.min.isr: 1
+      default.replication.factor: 1
+      min.insync.replicas: 1
+      inter.broker.protocol.version: "3.6"
+    storage:
+      type: jbod
+      volumes:
+      - id: 0
+        type: persistent-claim
+        size: 10Gi
+        deleteClaim: false
+  zookeeper:
+    replicas: 1
+    storage:
+      type: persistent-claim
+      size: 10Gi
+      deleteClaim: false
+  entityOperator:
+    topicOperator: {}
+    userOperator: {}
+EOF
+
+# Apply the Kafka cluster configuration
+kubectl apply -f kafka-cluster.yaml
+
+# Wait for Kafka cluster to be ready
+kubectl wait kafka/my-cluster --for=condition=Ready --timeout=300s -n kafka
+Create Kafka Topics
+cat > kafka-topics.yaml << 'EOF'
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: user-events
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  partitions: 3
+  replicas: 1
+  config:
+    retention.ms: 604800000
+    segment.ms: 86400000
+---
+apiVersion: kafka.strimzi.io/v1beta2
+kind: KafkaTopic
+metadata:
+  name: order-events
+  namespace: kafka
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  partitions: 3
+  replicas: 1
+  config:
+    retention.ms: 604800000
+    segment.ms: 86400000
+EOF
+
+# Create the topics
+kubectl apply -f kafka-topics.yaml
+
+# Verify topics are created
+kubectl get kafkatopics -n kafka
+Subtask 1.3: Install Kafka Source for Knative
+The Kafka Source connects Kafka topics to Knative Eventing, allowing Kafka messages to trigger serverless functions.
+
+Install Knative Kafka Source
+# Install Kafka Source CRDs and controller
+kubectl apply -f https://github.com/knative-extensions/eventing-kafka/releases/download/knative-v1.12.0/source.yaml
+
+# Verify installation
+kubectl get pods -n knative-eventing | grep kafka
+Create Kafka Source Configuration
+cat > kafka-source.yaml << 'EOF'
+apiVersion: sources.knative.dev/v1beta1
+kind: KafkaSource
+metadata:
+  name: user-events-source
+  namespace: default
+spec:
+  consumerGroup: knative-group
+  bootstrapServers:
+    - my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+  topics:
+    - user-events
+  sink:
+    ref:
+      apiVersion: messaging.knative.dev/v1
+      kind: InMemoryChannel
+      name: user-events-channel
+EOF
+
+# Apply the Kafka source
+kubectl apply -f kafka-source.yaml
+Task 2: Route Events from Kafka to Knative Service via Channels and Triggers
+Subtask 2.1: Create Knative Services
+We'll create serverless functions that will process events from Kafka.
+
+Create User Event Processor Service
+cat > user-event-processor.yaml << 'EOF'
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: user-event-processor
+  namespace: default
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "10"
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        env:
+        - name: TARGET
+          value: "User Event Processor"
+        ports:
+        - containerPort: 8080
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "128Mi"
+            cpu: "200m"
+EOF
+
+# Deploy the service
+kubectl apply -f user-event-processor.yaml
+
+# Wait for service to be ready
+kubectl wait --for=condition=Ready ksvc/user-event-processor --timeout=300s
+Create Order Event Processor Service
+cat > order-event-processor.yaml << 'EOF'
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: order-event-processor
+  namespace: default
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        env:
+        - name: TARGET
+          value: "Order Event Processor"
+        ports:
+        - containerPort: 8080
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "100m"
+          limits:
+            memory: "128Mi"
+            cpu: "200m"
+EOF
+
+# Deploy the service
+kubectl apply -f order-event-processor.yaml
+
+# Wait for service to be ready
+kubectl wait --for=condition=Ready ksvc/order-event-processor --timeout=300s
+Subtask 2.2: Create Channels for Event Routing
+Channels provide a way to route events between sources and sinks in Knative Eventing.
+
+Create InMemory Channels
+cat > channels.yaml << 'EOF'
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: user-events-channel
+  namespace: default
+spec: {}
+---
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: order-events-channel
+  namespace: default
+spec: {}
+---
+apiVersion: messaging.knative.dev/v1
+kind: InMemoryChannel
+metadata:
+  name: processed-events-channel
+  namespace: default
+spec: {}
+EOF
+
+# Create the channels
+kubectl apply -f channels.yaml
+
+# Verify channels are ready
+kubectl get channels
+Subtask 2.3: Create Triggers for Event Filtering and Routing
+Triggers define which events should be sent to which services based on filters.
+
+Create Triggers for User Events
+cat > user-triggers.yaml << 'EOF'
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: user-signup-trigger
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: user.signup
+      source: kafka.user-events
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: user-event-processor
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: user-login-trigger
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: user.login
+      source: kafka.user-events
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: user-event-processor
+EOF
+
+# Apply user triggers
+kubectl apply -f user-triggers.yaml
+Create Default Broker
+# Create default broker
+kubectl label namespace default knative-eventing-injection=enabled
+
+# Verify broker is created
+kubectl get brokers
+Update Kafka Source to Use Broker
+cat > kafka-source-broker.yaml << 'EOF'
+apiVersion: sources.knative.dev/v1beta1
+kind: KafkaSource
+metadata:
+  name: user-events-source
+  namespace: default
+spec:
+  consumerGroup: knative-group
+  bootstrapServers:
+    - my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+  topics:
+    - user-events
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default
+---
+apiVersion: sources.knative.dev/v1beta1
+kind: KafkaSource
+metadata:
+  name: order-events-source
+  namespace: default
+spec:
+  consumerGroup: knative-order-group
+  bootstrapServers:
+    - my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+  topics:
+    - order-events
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default
+EOF
+
+# Update Kafka sources
+kubectl apply -f kafka-source-broker.yaml
+Create Order Event Triggers
+cat > order-triggers.yaml << 'EOF'
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-created-trigger
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: order.created
+      source: kafka.order-events
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: order-event-processor
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: order-updated-trigger
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: order.updated
+      source: kafka.order-events
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: order-event-processor
+EOF
+
+# Apply order triggers
+kubectl apply -f order-triggers.yaml
+Subtask 2.4: Test the Event Flow
+Now we'll test our setup by producing messages to Kafka and verifying they reach our Knative services.
+
+Create Kafka Producer Pod
+cat > kafka-producer.yaml << 'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kafka-producer
+  namespace: kafka
+spec:
+  containers:
+  - name: kafka-producer
+    image: quay.io/strimzi/kafka:0.38.0-kafka-2.8.1
+    command:
+      - sleep
+      - "3600"
+    env:
+    - name: BOOTSTRAP_SERVERS
+      value: my-cluster-kafka-bootstrap:9092
+  restartPolicy: Never
+EOF
+
+# Create producer pod
+kubectl apply -f kafka-producer.yaml
+
+# Wait for pod to be ready
+kubectl wait --for=condition=Ready pod/kafka-producer -n kafka --timeout=300s
+Produce Test Messages
+# Produce user signup event
+kubectl exec -n kafka kafka-producer -- /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server my-cluster-kafka-bootstrap:9092 \
+  --topic user-events \
+  --property "parse.key=true" \
+  --property "key.separator=:" << 'EOF'
+user1:{"eventType":"user.signup","userId":"user1","email":"user1@example.com","timestamp":"2024-01-15T10:00:00Z"}
+EOF
+
+# Produce user login event
+kubectl exec -n kafka kafka-producer -- /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server my-cluster-kafka-bootstrap:9092 \
+  --topic user-events \
+  --property "parse.key=true" \
+  --property "key.separator=:" << 'EOF'
+user2:{"eventType":"user.login","userId":"user2","sessionId":"sess123","timestamp":"2024-01-15T10:05:00Z"}
+EOF
+
+# Produce order created event
+kubectl exec -n kafka kafka-producer -- /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server my-cluster-kafka-bootstrap:9092 \
+  --topic order-events \
+  --property "parse.key=true" \
+  --property "key.separator=:" << 'EOF'
+order1:{"eventType":"order.created","orderId":"order1","customerId":"user1","amount":99.99,"timestamp":"2024-01-15T10:10:00Z"}
+EOF
+Verify Event Processing
+# Check Kafka source status
+kubectl get kafkasources
+
+# Check if events are being processed
+kubectl get pods | grep user-event-processor
+kubectl get pods | grep order-event-processor
+
+# View logs from event processors
+kubectl logs -l serving.knative.dev/service=user-event-processor -c user-container
+
+kubectl logs -l serving.knative.dev/service=order-event-processor -c user-container
+Monitor Event Flow
+# Check broker status
+kubectl get brokers
+
+# Check trigger status
+kubectl get triggers
+
+# View detailed trigger information
+kubectl describe trigger user-signup-trigger
+kubectl describe trigger order-created-trigger
+Subtask 2.5: Create Advanced Event Processing Pipeline
+Let's create a more sophisticated event processing pipeline with multiple stages.
+
+Create Event Transformer Service
+cat > event-transformer.yaml << 'EOF'
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: event-transformer
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        env:
+        - name: TARGET
+          value: "Event Transformer"
+        - name: SINK_URL
+          value: "http://processed-events-channel.default.svc.cluster.local"
+        ports:
+        - containerPort: 8080
+EOF
+
+# Deploy transformer service
+kubectl apply -f event-transformer.yaml
+Create Multi-Stage Processing Pipeline
+cat > processing-pipeline.yaml << 'EOF'
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: transform-user-events
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: user.signup
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: event-transformer
+---
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata:
+  name: process-transformed-events
+  namespace: default
+spec:
+  broker: default
+  filter:
+    attributes:
+      type: event.transformed
+  subscriber:
+    ref:
+      apiVersion: serving.knative.dev/v1
+      kind: Service
+      name: user-event-processor
+EOF
+
+# Apply pipeline configuration
+kubectl apply -f processing-pipeline.yaml
+Troubleshooting Common Issues
+Issue 1: Kafka Source Not Receiving Messages
+Symptoms: Events are produced to Kafka but not reaching Knative services.
+
+Solutions:
+
+# Check Kafka source status
+kubectl describe kafkasource user-events-source
+
+# Verify Kafka connectivity
+kubectl exec -n kafka kafka-producer -- /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server my-cluster-kafka-bootstrap:9092 \
+  --topic user-events \
+  --from-beginning
+
+# Check Kafka source logs
+kubectl logs -n knative-eventing -l app=kafka-source-dispatcher
+Issue 2: Services Not Scaling
+Symptoms: Knative services remain at zero replicas despite incoming events.
+
+Solutions:
+
+# Check service configuration
+kubectl describe ksvc user-event-processor
+
+# Verify broker and trigger configuration
+kubectl get triggers -o yaml
+
+# Check event delivery
+kubectl get events --sort-by=.metadata.creationTimestamp
+Issue 3: Event Filtering Not Working
+Symptoms: All events are being sent to all services regardless of filters.
+
+Solutions:
+
+# Verify trigger filters
+kubectl describe trigger user-signup-trigger
+
+# Check event attributes
+kubectl logs -n knative-eventing -l app=broker-filter
+
+# Test with specific event attributes
+Verification and Testing
+Comprehensive System Test
+Create Test Script
+cat > test-event-flow.sh << 'EOF'
+#!/bin/bash
+
+echo "Testing Kafka to Knative Event Flow..."
+
+# Function to produce test event
+produce_event() {
+    local topic=$1
+    local key=$2
+    local message=$3
+    
+    kubectl exec -n kafka kafka-producer -- /opt/kafka/bin/kafka-console-producer.sh \
+        --bootstrap-server my-cluster-kafka-bootstrap:9092 \
+        --topic $topic \
+        --property "parse.key=true" \
+        --property "key.separator=:" << EOF
+$key:$message
+EOF
+}
+
+# Test user events
+echo "Producing user signup event..."
+produce_event "user-events" "test-user-1" '{"eventType":"user.signup","userId":"test-user-1","email":"test@example.com"}'
+
+echo "Producing user login event..."
+produce_event "user-events" "test-user-2" '{"eventType":"user.login","userId":"test-user-2","sessionId":"test-session"}'
+
+# Test order events
+echo "Producing order created event..."
+produce_event "order-events" "test-order-1" '{"eventType":"order.created","orderId":"test-order-1","customerId":"test-user-1"}'
+
+echo "Waiting for events to be processed..."
+sleep 10
+
+# Check if services scaled up
+echo "Checking service scaling..."
+kubectl get pods | grep -E "(user-event-processor|order-event-processor)"
+
+echo "Test completed!"
+EOF
+
+# Make script executable and run
+chmod +x test-event-flow.sh
+./test-event-flow.sh
+Monitor Event Processing
+# Watch pods scaling in real-time
+watch kubectl get pods
+
+# Monitor broker metrics
+kubectl get brokers -o yaml
+
+# Check event delivery status
+kubectl get triggers -o wide
+Performance Optimization
+Scaling Configuration
+Optimize Kafka Source Configuration
+cat > optimized-kafka-source.yaml << 'EOF'
+apiVersion: sources.knative.dev/v1beta1
+kind: KafkaSource
+metadata:
+  name: optimized-user-events-source
+  namespace: default
+spec:
+  consumerGroup: knative-optimized-group
+  bootstrapServers:
+    - my-cluster-kafka-bootstrap.kafka.svc.cluster.local:9092
+  topics:
+    - user-events
+  consumers: 3
+  sink:
+    ref:
+      apiVersion: eventing.knative.dev/v1
+      kind: Broker
+      name: default
+  config:
+    session.timeout.ms: "30000"
+    max.poll.records: "500"
+    fetch.min.bytes: "1024"
+EOF
+
+# Apply optimized configuration
+kubectl apply -f optimized-kafka-source.yaml
+Configure Service Autoscaling
+cat > autoscaling-config.yaml << 'EOF'
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: high-performance-processor
+  namespace: default
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "2"
+        autoscaling.knative.dev/maxScale: "50"
+        autoscaling.knative.dev/target: "100"
+        autoscaling.knative.dev/metric: "concurrency"
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        env:
+        - name: TARGET
+          value: "High Performance Processor"
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "200m"
+          limits:
+            memory: "256Mi"
+            cpu: "500m"
+EOF
+
+# Deploy high-performance service
+kubectl apply -f autoscaling-config.yaml
+Cleanup
+When you're finished with the lab, clean up the resources:
+
+# Delete Knative services
+kubectl delete ksvc --all
+
+# Delete triggers and brokers
+kubectl delete triggers --all
+kubectl delete brokers --all
+
+# Delete channels
+kubectl delete channels --all
+
+# Delete Kafka sources
+kubectl delete kafkasources --all
+
+# Delete Kafka cluster
+kubectl delete kafka my-cluster -n kafka
+
+# Delete Kafka topics
+kubectl delete kafkatopics --all -n kafka
+
+# Delete namespaces
+kubectl delete namespace kafka
+
+# Remove Knative components (optional)
+kubectl delete -f https://github.com/knative/eventing/releases/download/knative-v1.12.0/eventing-core.yaml
+kubectl delete -f https://github.com/knative/serving/releases/download/knative-v1.12.0/serving-core.yaml
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Integrated Apache Kafka with Knative Eventing to create a powerful event-driven architecture that combines the reliability of Kafka with the scalability of serverless computing
+Implemented event routing patterns using channels, triggers, and brokers to create sophisticated event processing pipelines
+Created serverless functions that automatically scale based on incoming Kafka events, demonstrating the power of event-driven serverless architectures
+Configured event filtering and routing to ensure events reach the appropriate processing services based on their type and attributes
+Built a complete event processing pipeline that can handle real-world scenarios like user management and order processing
+This integration between Kafka and Knative Eventing is particularly valuable in modern cloud-native applications because it provides:
+
+Reliable event delivery through Kafka's durability guarantees
+Automatic scaling of processing functions based on event volume
+Cost efficiency by scaling to zero when no events are being processed
+Event filtering and routing capabilities for complex business logic
+Decoupled architecture that allows independent scaling and deployment of event producers and consumers
+The skills you've developed in this lab are directly applicable to the Red Hat Certified Specialist in Event-Driven Application Development exam and are essential for building production-ready event-driven systems in enterprise environments. You now understand how to leverage open-source tools to create scalable, efficient, and maintainable event processing architectures that can handle varying workloads while minimizing operational overhead.

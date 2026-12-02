@@ -1,0 +1,17 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: event-transformer
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - image: gcr.io/knative-samples/helloworld-go
+        env:
+        - name: TARGET
+          value: "Event Transformer"
+        - name: SINK_URL
+          value: "http://processed-events-channel.default.svc.cluster.local"
+        ports:
+        - containerPort: 8080
