@@ -1,0 +1,389 @@
+Lab 14: Using Distributed Tracing Tools (Jaeger)
+Objectives
+By the end of this lab, students will be able to:
+
+Understand the fundamentals of distributed tracing in event-driven architectures
+Install and configure Jaeger for distributed tracing using Docker
+Integrate Jaeger tracing into a small set of interacting microservices
+Analyze trace data in the Jaeger UI to identify performance bottlenecks and failures
+Apply custom span tags, logs, and baggage propagation to enrich trace context
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of microservices architecture
+Familiarity with containerization concepts (Docker)
+Knowledge of REST APIs and HTTP protocols
+Basic understanding of event-driven systems
+Experience with command-line interfaces
+Basic knowledge of Python
+This lab is intended for an isolated, self-owned practice environment (a local machine or lab VM with Docker installed) used strictly for defensive, educational purposes: learning how distributed tracing works so that engineers can better instrument, monitor, and troubleshoot their own systems.
+
+Install the required tools with:
+
+python3 -m venv ~/jaeger-lab-venv
+source ~/jaeger-lab-venv/bin/activate
+pip install --upgrade pip
+pip install Flask==2.3.3 requests==2.31.0 jaeger-client==4.8.0
+Verify Docker is available:
+
+docker --version
+Task 1: Setting Up Jaeger Infrastructure
+Subtask 1.1: Deploy Jaeger All-in-One Container
+Create a working directory:
+mkdir -p ~/jaeger-lab
+cd ~/jaeger-lab
+Start the Jaeger All-in-One container:
+docker run -d --name jaeger \
+  -e COLLECTOR_ZIPKIN_HOST_PORT=:9411 \
+  -p 16686:16686 \
+  -p 14268:14268 \
+  -p 14250:14250 \
+  -p 9411:9411 \
+  jaegertracing/all-in-one:latest
+Verify the container is running:
+docker ps --filter "name=jaeger"
+Open the Jaeger UI in a browser at http://localhost:16686. You should see the Jaeger dashboard with a Service dropdown (it will be empty until traces are generated in Task 2).
+Deliverable: docker ps output showing the jaeger container with status Up, and a successfully loaded Jaeger UI page at http://localhost:16686.
+
+Subtask 1.2: Understand Jaeger's Components and Ports
+Jaeger All-in-One bundles the Agent, Collector, Query service, and UI into a single container. Review the ports you exposed:
+
+16686: Jaeger UI (web interface, served by the Query service)
+14268: HTTP endpoint for spans sent directly to the Collector (/api/traces)
+14250: gRPC endpoint used by the Collector
+9411: Zipkin-compatible HTTP endpoint
+Confirm the UI's backing API responds:
+
+curl -s "http://localhost:16686/api/services"
+Deliverable: JSON output similar to {"data":[],"total":0,...} (empty because no traces exist yet). This confirms the Query API is reachable and ready to receive service data once your applications start reporting spans.
+
+Task 2: Instrumenting Two Microservices with Tracing
+To keep the lab focused and fully completable, we build two services: an order-service that receives orders, and an inventory-service that the order-service calls to check stock. This is enough to demonstrate parent-child spans, cross-service context propagation, and error tracing without excessive scope.
+
+Subtask 2.1: Build the Inventory Service
+Create the project structure:
+mkdir -p ~/jaeger-lab/services/order-service
+mkdir -p ~/jaeger-lab/services/inventory-service
+Create ~/jaeger-lab/services/inventory-service/app.py:
+from flask import Flask, request, jsonify
+import time
+import random
+from jaeger_client import Config
+import opentracing
+
+app = Flask(__name__)
+
+config = Config(
+    config={
+        'sampler': {'type': 'const', 'param': 1},
+        'logging': True,
+        'local_agent': {
+            'reporting_host': 'localhost',
+            'reporting_port': 6831,
+        },
+    },
+    service_name='inventory-service',
+    validate=True,
+)
+tracer = config.initialize_tracer()
+opentracing.set_global_tracer(tracer)
+
+INVENTORY = {
+    'laptop': 10,
+    'mouse': 50,
+    'keyboard': 25,
+    'monitor': 8,
+    'headphones': 30,
+}
+
+
+@app.route('/health')
+def health():
+    return jsonify({"status": "healthy", "service": "inventory-service"})
+
+
+@app.route('/check', methods=['POST'])
+def check_inventory():
+    span_ctx = tracer.extract(opentracing.Format.HTTP_HEADERS, request.headers)
+
+    with tracer.start_span('check_inventory', child_of=span_ctx) as span:
+        span.set_tag('component', 'inventory-service')
+        span.set_tag('http.method', 'POST')
+        span.set_tag('http.url', '/check')
+
+        data = request.get_json()
+        items = data.get('items', [])
+        span.set_tag('inventory.items_count', len(items))
+
+        time.sleep(random.uniform(0.05, 0.2))
+
+        all_available = True
+        unavailable_items = []
+
+        for item in items:
+            item_name = item.get('name', '').lower()
+            quantity = item.get('quantity', 1)
+
+            span.log_kv({
+                'event': 'checking_item',
+                'item': item_name,
+                'requested_quantity': quantity,
+            })
+
+            available_quantity = INVENTORY.get(item_name, 0)
+            if available_quantity < quantity:
+                all_available = False
+                unavailable_items.append({
+                    'name': item_name,
+                    'requested': quantity,
+                    'available': available_quantity,
+                })
+
+        span.set_tag('inventory.all_available', all_available)
+        span.log_kv({
+            'event': 'inventory_check_complete',
+            'available': all_available,
+            'unavailable_count': len(unavailable_items),
+        })
+
+        return jsonify({
+            "available": all_available,
+            "unavailable_items": unavailable_items,
+        })
+
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5002)
+Deliverable: file saved at ~/jaeger-lab/services/inventory-service/app.py with no syntax errors (verify with python3 -m py_compile app.py).
+
+Subtask 2.2: Build the Order Service
+Create ~/jaeger-lab/services/order-service/app.py:
+from flask import Flask, request, jsonify
+import requests
+import time
+import random
+from jaeger_client import Config
+import opentracing
+
+app = Flask(__name__)
+
+config = Config(
+    config={
+        'sampler': {'type': 'const', 'param': 1},
+        'logging': True,
+        'local_agent': {
+            'reporting_host': 'localhost',
+            'reporting_port': 6831,
+        },
+    },
+    service_name='order-service',
+    validate=True,
+)
+tracer = config.initialize_tracer()
+opentracing.set_global_tracer(tracer)
+
+
+@app.route('/health')
+def health():
+    return jsonify({"status": "healthy", "service": "order-service"})
+
+
+@app.route('/order', methods=['POST'])
+def create_order():
+    with tracer.start_span('create_order') as span:
+        span.set_tag('component', 'order-service')
+        span.set_tag('http.method', 'POST')
+        span.set_tag('http.url', '/order')
+
+        order_data = request.get_json()
+        order_id = random.randint(1000, 9999)
+
+        span.set_tag('order.id', order_id)
+        span.set_tag('order.items_count', len(order_data.get('items', [])))
+
+        time.sleep(0.1)
+
+        inventory_result = check_inventory(order_data.get('items', []), span)
+
+        if not inventory_result.get('available'):
+            span.set_tag('error', True)
+            span.log_kv({'event': 'inventory_unavailable', 'order_id': order_id})
+            return jsonify({"error": "Items not available",
+                             "unavailable_items": inventory_result.get('unavailable_items', [])}), 400
+
+        span.log_kv({'event': 'order_created', 'order_id': order_id})
+        return jsonify({
+            "order_id": order_id,
+            "status": "created",
+            "total": order_data.get('total', 0),
+        })
+
+
+def check_inventory(items, parent_span):
+    with tracer.start_span('check_inventory_call', child_of=parent_span) as span:
+        span.set_tag('component', 'order-service')
+        span.set_tag('operation', 'inventory_check')
+
+        headers = {}
+        tracer.inject(span, opentracing.Format.HTTP_HEADERS, headers)
+
+        try:
+            response = requests.post(
+                'http://localhost:5002/check',
+                json={'items': items},
+                headers=headers,
+                timeout=5,
+            )
+            result = response.json()
+            span.set_tag('inventory.available', result.get('available', False))
+            return result
+        except requests.exceptions.RequestException as e:
+            span.set_tag('error', True)
+            span.log_kv({'event': 'inventory_service_error', 'error': str(e)})
+            return {'available': False, 'unavailable_items': []}
+
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5001)
+Deliverable: file saved at ~/jaeger-lab/services/order-service/app.py with no syntax errors (verify with python3 -m py_compile app.py).
+
+Subtask 2.3: Start Both Services and Generate Traces
+In Terminal 1, start the inventory service:
+source ~/jaeger-lab-venv/bin/activate
+cd ~/jaeger-lab/services/inventory-service
+python3 app.py
+In Terminal 2, start the order service:
+source ~/jaeger-lab-venv/bin/activate
+cd ~/jaeger-lab/services/order-service
+python3 app.py
+In a third terminal, verify both are healthy:
+curl -s http://localhost:5001/health
+curl -s http://localhost:5002/health
+Expected output: two JSON objects, each with "status": "healthy".
+
+Generate a successful trace and a failing trace:
+curl -s -X POST http://localhost:5001/order \
+  -H "Content-Type: application/json" \
+  -d '{"items": [{"name": "laptop", "quantity": 1}, {"name": "mouse", "quantity": 2}], "total": 1299.99}'
+
+curl -s -X POST http://localhost:5001/order \
+  -H "Content-Type: application/json" \
+  -d '{"items": [{"name": "laptop", "quantity": 50}], "total": 6499.95}'
+The first request should return an order_id with "status": "created". The second should return HTTP 400 with "error": "Items not available" since 50 laptops exceed the stock of 10.
+
+Deliverable: two distinct HTTP responses as described above, produced by real calls between order-service and inventory-service.
+
+Task 3: Analyzing Traces and Adding Custom Context
+Subtask 3.1: Explore Traces in the Jaeger UI
+Open http://localhost:16686 in your browser.
+In the Service dropdown, select order-service, then click Find Traces.
+You should see at least two traces corresponding to the requests from Task 2, Subtask 2.3.
+Click on the successful trace. Confirm you can see:
+A root span create_order from order-service
+A child span check_inventory_call from order-service
+A child span check_inventory from inventory-service, nested under the call span
+Click on the failed trace (total quantity of 50 laptops). Confirm the create_order span shows a red error indicator, and expand its Logs to see the inventory_unavailable event.
+Deliverable: a screenshot or written note identifying the span hierarchy (create_order -> check_inventory_call -> check_inventory) and confirming the error trace shows error=true on the root span.
+
+Subtask 3.2: Query Traces Programmatically
+Create ~/jaeger-lab/query_traces.py:
+import requests
+
+JAEGER_QUERY_URL = "http://localhost:16686/api/traces"
+
+
+def get_recent_traces(service_name, limit=20):
+    params = {
+        'service': service_name,
+        'limit': limit,
+    }
+    response = requests.get(JAEGER_QUERY_URL, params=params)
+    response.raise_for_status()
+    return response.json()
+
+
+def summarize(traces_payload):
+    traces = traces_payload.get('data', [])
+    print(f"Retrieved {len(traces)} traces for order-service")
+
+    for trace in traces:
+        trace_id = trace.get('traceID')
+        spans = trace.get('spans', [])
+        total_duration_ms = max((s.get('startTime', 0) + s.get('duration', 0) for s in spans), default=0)
+        has_error = any(
+            tag.get('key') == 'error' and tag.get('value') is True
+            for span in spans
+            for tag in span.get('tags', [])
+        )
+        print(f"trace={trace_id} spans={len(spans)} error={has_error}")
+
+
+if __name__ == "__main__":
+    payload = get_recent_traces('order-service')
+    summarize(payload)
+Run the query script:
+cd ~/jaeger-lab
+python3 query_traces.py
+Expected output: one line per trace, showing a trace=<id>, spans=<count>, and error=True or error=False, matching what you observed in the UI.
+
+Deliverable: console output listing at least two traces, with one showing error=True.
+
+Subtask 3.3: Add Baggage Propagation for Cross-Service Context
+Baggage lets you attach key-value context (such as a customer or request identifier) that automatically propagates across every span in a trace, including calls to downstream services.
+
+Modify ~/jaeger-lab/services/order-service/app.py: update the create_order function so it sets baggage on the root span. Replace the body of create_order with the version below (the rest of the file, including check_inventory and the if __name__ block, stays the same):
+@app.route('/order', methods=['POST'])
+def create_order():
+    with tracer.start_span('create_order') as span:
+        span.set_tag('component', 'order-service')
+        span.set_tag('http.method', 'POST')
+        span.set_tag('http.url', '/order')
+
+        order_data = request.get_json()
+        order_id = random.randint(1000, 9999)
+        customer_id = order_data.get('customer_id', 'anonymous')
+
+        span.set_tag('order.id', order_id)
+        span.set_tag('order.items_count', len(order_data.get('items', [])))
+        span.set_baggage_item('customer.id', str(customer_id))
+
+        time.sleep(0.1)
+
+        inventory_result = check_inventory(order_data.get('items', []), span)
+
+        if not inventory_result.get('available'):
+            span.set_tag('error', True)
+            span.log_kv({'event': 'inventory_unavailable', 'order_id': order_id})
+            return jsonify({"error": "Items not available",
+                             "unavailable_items": inventory_result.get('unavailable_items', [])}), 400
+
+        span.log_kv({'event': 'order_created', 'order_id': order_id})
+        return jsonify({
+            "order_id": order_id,
+            "status": "created",
+            "total": order_data.get('total', 0),
+        })
+Update the inventory service to read the propagated baggage. In ~/jaeger-lab/services/inventory-service/app.py, add a log entry inside check_inventory that reads the baggage item. Insert this line immediately after the with tracer.start_span(...) block begins (right after the three span.set_tag(...) calls for component, http.method, http.url):
+        customer_id = span.get_baggage_item('customer.id')
+        span.log_kv({'event': 'received_baggage', 'customer.id': customer_id})
+Restart both services (stop each with Ctrl+C in its terminal and rerun python3 app.py).
+
+Send a request that includes customer_id:
+
+curl -s -X POST http://localhost:5001/order \
+  -H "Content-Type: application/json" \
+  -d '{"customer_id": "cust-4471", "items": [{"name": "keyboard", "quantity": 1}], "total": 79.99}'
+In the Jaeger UI, find this new trace under order-service, open it, and expand the check_inventory span from inventory-service. Confirm its Logs section contains the event received_baggage with customer.id equal to cust-4471.
+Deliverable: a trace in the Jaeger UI where the inventory-service span logs the baggage value cust-4471, proving context propagated across the HTTP call without being explicitly passed as a request body field.
+
+Expected Outcomes
+A running Jaeger All-in-One instance accessible at http://localhost:16686 with trace data from at least two real microservices
+A clear understanding of parent-child span relationships and how trace context propagates over HTTP headers between services
+Working knowledge of tagging, structured logging on spans, and baggage propagation as tools for enriching and correlating trace data
+Troubleshooting
+Issue 1: Jaeger UI shows no services in the dropdown. Symptom: http://localhost:16686 loads, but the Service dropdown is empty even after sending requests. Diagnostic hint: confirm the Flask apps actually started without import errors, and check that local_agent.reporting_port (6831, UDP) matches the port Jaeger's container exposes for the compact thrift protocol; also verify with docker logs jaeger that spans are being received.
+
+Issue 2: check_inventory calls fail with a connection error. Symptom: the order-service returns "available": false for every request, even for items in stock. Diagnostic hint: check that the inventory-service terminal shows incoming requests on port 5002; if not, confirm no other process is bound to that port with lsof -i :5002 (or netstat -tulpn | grep 5002) and that both services are running simultaneously in separate terminals.
+
+Conclusion
+In this lab, you deployed Jaeger as a self-contained distributed tracing backend using Docker, then instrumented two cooperating Flask microservices to emit spans, tags, structured logs, and propagated baggage. You used the Jaeger UI and its query API to correlate a multi-service request into a single trace, distinguish successful flows from failures, and confirm that context such as a customer identifier travels transparently across service boundaries via HTTP headers. These are the same core mechanisms (span hierarchy, context propagation, and tag/log enrichment) that underpin tracing in production event-driven and microservices architectures, and the debugging skills practiced here directly transfer to diagnosing latency and failure patterns in real distributed systems.
