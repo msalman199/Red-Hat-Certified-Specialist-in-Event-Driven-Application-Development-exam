@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-consumer
+  namespace: event-driven-secure
+  labels:
+    app: event-consumer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: event-consumer
+  template:
+    metadata:
+      labels:
+        app: event-consumer
+    spec:
+      serviceAccountName: event-consumer-sa
+      containers:
+      - name: event-consumer
+        image: registry.access.redhat.com/ubi8/python-39:latest
+        ports:
+        - containerPort: 8081
+        command: ["/bin/bash", "-c"]
+        args:
+        - "pip install --user requests && python3 /app/consumer.py"
+        volumeMounts:
+        - name: consumer-code
+          mountPath: /app
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+      volumes:
+      - name: consumer-code
+        configMap:
+          name: event-consumer-code

@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: security-monitor
+  namespace: event-driven-secure
+  labels:
+    app: security-monitor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: security-monitor
+  template:
+    metadata:
+      labels:
+        app: security-monitor
+    spec:
+      serviceAccountName: event-monitor-sa
+      containers:
+      - name: security-monitor
+        image: registry.access.redhat.com/ubi8/python-39:latest
+        ports:
+        - containerPort: 8083
+        command: ["/bin/bash", "-c"]
+        args:
+        - "pip install --user requests && python3 /app/monitor.py"
+        volumeMounts:
+        - name: monitor-code
+          mountPath: /app
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+      volumes:
+      - name: monitor-code
+        configMap:
+          name: security-monitor-code

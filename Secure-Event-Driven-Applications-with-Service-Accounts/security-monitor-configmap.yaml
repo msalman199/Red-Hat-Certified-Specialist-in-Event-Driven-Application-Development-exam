@@ -1,0 +1,118 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: security-monitor-code
+  namespace: event-driven-secure
+data:
+  monitor.py: |
+    import json
+    import requests
+    from datetime import datetime
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    NAMESPACE = open('/var/run/secrets/kubernetes.io/serviceaccount/namespace').read().strip()
+    CA_CERT = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+    TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token'
+    API_BASE = 'https://kubernetes.default.svc'
+
+    def get_token():
+        with open(TOKEN_PATH, 'r') as f:
+            return f.read().strip()
+
+    def auth_headers():
+        return {"Authorization": "Bearer {}".format(get_token())}
+
+    class SecurityMonitor(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/health':
+                self._respond(200, {"status": "Security Monitor healthy"})
+            elif self.path == '/security-status':
+                self.check_security_status()
+            elif self.path == '/audit-log':
+                self.get_audit_log()
+            else:
+                self._respond(404, {"error": "not found"})
+
+        def _respond(self, code, payload):
+            self.send_response(code)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def check_security_status(self):
+            try:
+                headers = auth_headers()
+                pods_url = "{}/api/v1/namespaces/{}/pods".format(API_BASE, NAMESPACE)
+                response = requests.get(pods_url, headers=headers, verify=CA_CERT, timeout=10)
+
+                if response.status_code != 200:
+                    self._respond(502, {"error": "API call failed", "status_code": response.status_code})
+                    return
+
+                pods = response.json().get('items', [])
+                report = []
+                for pod in pods:
+                    pod_name = pod['metadata']['name']
+                    service_account = pod['spec'].get('serviceAccountName', 'default')
+                    containers = pod['spec'].get('containers', [])
+                    non_root_enforced = all(
+                        c.get('securityContext', {}).get('runAsNonRoot', False) for c in containers
+                    )
+                    priv_escalation_blocked = all(
+                        c.get('securityContext', {}).get('allowPrivilegeEscalation', True) is False
+                        for c in containers
+                    )
+                    report.append({
+                        "pod": pod_name,
+                        "service_account": service_account,
+                        "runs_as_non_root": non_root_enforced,
+                        "privilege_escalation_blocked": priv_escalation_blocked,
+                        "phase": pod['status'].get('phase', 'Unknown')
+                    })
+
+                self._respond(200, {
+                    "checked_at": datetime.now().isoformat(),
+                    "namespace": NAMESPACE,
+                    "pod_count": len(report),
+                    "pods": report
+                })
+            except Exception as e:
+                self._respond(500, {"error": str(e)})
+
+        def get_audit_log(self):
+            try:
+                headers = auth_headers()
+                events_url = "{}/api/v1/namespaces/{}/events".format(API_BASE, NAMESPACE)
+                response = requests.get(events_url, headers=headers, verify=CA_CERT, timeout=10)
+
+                if response.status_code != 200:
+                    self._respond(502, {"error": "API call failed", "status_code": response.status_code})
+                    return
+
+                items = response.json().get('items', [])
+                audit_entries = sorted(
+                    [
+                        {
+                            "name": e['metadata']['name'],
+                            "reason": e.get('reason', ''),
+                            "message": e.get('message', ''),
+                            "source_component": e.get('source', {}).get('component', 'unknown'),
+                            "timestamp": e.get('lastTimestamp', e.get('firstTimestamp', ''))
+                        }
+                        for e in items
+                    ],
+                    key=lambda x: x['timestamp']
+                )
+
+                self._respond(200, {
+                    "namespace": NAMESPACE,
+                    "entry_count": len(audit_entries),
+                    "audit_log": audit_entries
+                })
+            except Exception as e:
+                self._respond(500, {"error": str(e)})
+
+    if __name__ == '__main__':
+        server = HTTPServer(('0.0.0.0', 8083), SecurityMonitor)
+        print("Security Monitor starting on port 8083...")
+        server.serve_forever()

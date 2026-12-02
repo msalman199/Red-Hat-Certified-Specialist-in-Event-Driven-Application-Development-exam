@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-producer
+  namespace: event-driven-secure
+  labels:
+    app: event-producer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: event-producer
+  template:
+    metadata:
+      labels:
+        app: event-producer
+    spec:
+      serviceAccountName: event-producer-sa
+      containers:
+      - name: event-producer
+        image: registry.access.redhat.com/ubi8/python-39:latest
+        ports:
+        - containerPort: 8080
+        command: ["/bin/bash", "-c"]
+        args:
+        - "pip install --user requests && python3 /app/producer.py"
+        volumeMounts:
+        - name: producer-code
+          mountPath: /app
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+      volumes:
+      - name: producer-code
+        configMap:
+          name: event-producer-code

@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: event-driven-secure
+  labels:
+    app: api-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: api-gateway
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+    spec:
+      serviceAccountName: event-monitor-sa
+      containers:
+      - name: api-gateway
+        image: registry.access.redhat.com/ubi8/python-39:latest
+        ports:
+        - containerPort: 8082
+        env:
+        - name: PRODUCER_SERVICE_URL
+          value: "http://event-producer-service:8080"
+        - name: CONSUMER_SERVICE_URL
+          value: "http://event-consumer-service:8081"
+        command: ["/bin/bash", "-c"]
+        args:
+        - "pip install --user requests && python3 /app/gateway.py"
+        volumeMounts:
+        - name: gateway-code
+          mountPath: /app
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+      volumes:
+      - name: gateway-code
+        configMap:
+          name: api-gateway-code

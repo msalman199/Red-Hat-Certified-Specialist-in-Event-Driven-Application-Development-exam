@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-gateway-code
+  namespace: event-driven-secure
+data:
+  gateway.py: |
+    import os
+    import json
+    import requests
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    PRODUCER_URL = os.environ.get('PRODUCER_SERVICE_URL')
+    CONSUMER_URL = os.environ.get('CONSUMER_SERVICE_URL')
+
+    class APIGateway(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/health':
+                self._respond(200, {"status": "API Gateway healthy"})
+            elif self.path == '/api/produce':
+                self._proxy(PRODUCER_URL + '/produce')
+            elif self.path == '/api/consume':
+                self._proxy(CONSUMER_URL + '/consume', timeout=20)
+            elif self.path == '/api/events':
+                self._proxy(CONSUMER_URL + '/events')
+            else:
+                self._respond(404, {"error": "endpoint not found"})
+
+        def _respond(self, code, payload):
+            self.send_response(code)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def _proxy(self, url, timeout=10):
+            try:
+                response = requests.get(url, timeout=timeout)
+                self.send_response(response.status_code)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(response.content)
+            except Exception as e:
+                self._respond(502, {"error": "upstream request failed", "detail": str(e)})
+
+    if __name__ == '__main__':
+        server = HTTPServer(('0.0.0.0', 8082), APIGateway)
+        print("API Gateway starting on port 8082...")
+        server.serve_forever()

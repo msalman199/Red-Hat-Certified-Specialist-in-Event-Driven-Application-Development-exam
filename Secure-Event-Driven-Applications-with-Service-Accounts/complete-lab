@@ -1,0 +1,811 @@
+Lab 19: Secure Event-Driven Applications with Service Accounts
+Objectives
+By the end of this lab, you will be able to:
+
+Create and configure Kubernetes service accounts for event-driven application components in OpenShift
+Configure role-based access control (RBAC) so each service account has only the permissions it needs
+Deploy event-driven applications that authenticate to the Kubernetes API using service account tokens
+Implement secure inter-service communication through an API gateway
+Deploy a security monitoring component that audits service account activity and RBAC permissions
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes/OpenShift concepts (Pods, Deployments, Services)
+Familiarity with YAML configuration files
+Knowledge of containerized applications
+Understanding of REST APIs and HTTP authentication (Bearer tokens)
+Basic command-line interface experience
+Your lab environment (Al Nafi ready-to-use cloud machine) already includes an OpenShift cluster (4.12+) with the oc CLI configured. No additional installation is required, but confirm your tools are available:
+
+oc version --client
+curl --version | head -n 1
+Lab Environment Setup
+Log in and create a dedicated project:
+# Login to OpenShift (credentials provided in your lab environment)
+oc login --server=https://api.cluster.local:6443
+
+# Create a new project for our event-driven application
+oc new-project event-driven-secure --display-name="Secure Event-Driven Apps"
+
+# Verify project creation
+oc project event-driven-secure
+Deliverable: oc project event-driven-secure reports Using project "event-driven-secure".
+
+Task 1: Create Service Accounts and RBAC for Event-Driven Components
+Step 1.1: Create Service Accounts
+# Create service accounts for each application component
+oc create serviceaccount event-producer-sa
+oc create serviceaccount event-consumer-sa
+oc create serviceaccount event-monitor-sa
+
+# Verify service accounts creation
+oc get serviceaccounts
+Deliverable: oc get serviceaccounts lists event-producer-sa, event-consumer-sa, event-monitor-sa, plus the default builder, default, and deployer accounts that OpenShift creates automatically.
+
+Step 1.2: Define Least-Privilege Roles
+Each component gets only the permissions it needs: the producer creates events, the consumer reads events, and the monitor reads events, pods, and deployments for auditing.
+
+cat > event-producer-role.yaml << 'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: event-driven-secure
+  name: event-producer-role
+rules:
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "list"]
+EOF
+
+cat > event-consumer-role.yaml << 'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: event-driven-secure
+  name: event-consumer-role
+rules:
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list", "watch"]
+EOF
+
+cat > monitoring-role.yaml << 'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: event-driven-secure
+  name: monitoring-role
+rules:
+- apiGroups: [""]
+  resources: ["events", "pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["apps"]
+  resources: ["deployments"]
+  verbs: ["get", "list", "watch"]
+EOF
+
+oc apply -f event-producer-role.yaml
+oc apply -f event-consumer-role.yaml
+oc apply -f monitoring-role.yaml
+
+# Verify roles
+oc get roles
+Step 1.3: Bind Roles to Service Accounts
+cat > event-producer-rolebinding.yaml << 'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: event-producer-binding
+  namespace: event-driven-secure
+subjects:
+- kind: ServiceAccount
+  name: event-producer-sa
+  namespace: event-driven-secure
+roleRef:
+  kind: Role
+  name: event-producer-role
+  apiGroup: rbac.authorization.k8s.io
+EOF
+
+cat > event-consumer-rolebinding.yaml << 'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: event-consumer-binding
+  namespace: event-driven-secure
+subjects:
+- kind: ServiceAccount
+  name: event-consumer-sa
+  namespace: event-driven-secure
+roleRef:
+  kind: Role
+  name: event-consumer-role
+  apiGroup: rbac.authorization.k8s.io
+EOF
+
+cat > monitoring-rolebinding.yaml << 'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: monitoring-binding
+  namespace: event-driven-secure
+subjects:
+- kind: ServiceAccount
+  name: event-monitor-sa
+  namespace: event-driven-secure
+roleRef:
+  kind: Role
+  name: monitoring-role
+  apiGroup: rbac.authorization.k8s.io
+EOF
+
+oc apply -f event-producer-rolebinding.yaml
+oc apply -f event-consumer-rolebinding.yaml
+oc apply -f monitoring-rolebinding.yaml
+
+oc get rolebindings
+Step 1.4: Verify RBAC with auth can-i
+# Confirm each service account has exactly the permissions expected
+oc auth can-i create events --as=system:serviceaccount:event-driven-secure:event-producer-sa
+oc auth can-i watch events --as=system:serviceaccount:event-driven-secure:event-consumer-sa
+oc auth can-i list deployments --as=system:serviceaccount:event-driven-secure:event-monitor-sa
+
+# Confirm the consumer cannot create events (least privilege in action)
+oc auth can-i create events --as=system:serviceaccount:event-driven-secure:event-consumer-sa
+Deliverable: The first three commands print yes. The final command prints no, confirming the consumer service account is correctly restricted to read-only access.
+
+Expected Result for Task 1: Three service accounts exist, each with its own Role and RoleBinding, and oc auth can-i confirms least-privilege access boundaries.
+
+Task 2: Deploy Event Producer and Consumer with Service Account Authentication
+Applications running inside a pod automatically get their service account's token mounted at /var/run/secrets/kubernetes.io/serviceaccount/token, along with the cluster CA certificate at /var/run/secrets/kubernetes.io/serviceaccount/ca.crt. The applications below read these files directly rather than relying on manually created token secrets, which matches OpenShift's built-in token-projection behavior.
+
+Step 2.1: Deploy the Event Producer
+cat > event-producer-configmap.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: event-producer-code
+  namespace: event-driven-secure
+data:
+  producer.py: |
+    import os
+    import json
+    import time
+    from datetime import datetime, timezone
+    import requests
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    NAMESPACE = open('/var/run/secrets/kubernetes.io/serviceaccount/namespace').read().strip()
+    CA_CERT = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+    TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token'
+
+    def get_token():
+        with open(TOKEN_PATH, 'r') as f:
+            return f.read().strip()
+
+    class EventProducer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/health':
+                self._respond(200, {"status": "healthy"})
+            elif self.path == '/produce':
+                self.produce_event()
+            else:
+                self._respond(404, {"error": "not found"})
+
+        def _respond(self, code, payload):
+            self.send_response(code)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def produce_event(self):
+            try:
+                token = get_token()
+                now = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                event_name = "custom-event-{}".format(int(time.time() * 1000))
+                event_data = {
+                    "apiVersion": "v1",
+                    "kind": "Event",
+                    "metadata": {"name": event_name, "namespace": NAMESPACE},
+                    "involvedObject": {"kind": "Pod", "name": "event-producer", "namespace": NAMESPACE},
+                    "reason": "EventProduced",
+                    "message": "Event produced at {}".format(now),
+                    "type": "Normal",
+                    "firstTimestamp": now,
+                    "lastTimestamp": now,
+                    "count": 1,
+                    "source": {"component": "event-producer"}
+                }
+                headers = {"Authorization": "Bearer {}".format(token), "Content-Type": "application/json"}
+                api_url = "https://kubernetes.default.svc/api/v1/namespaces/{}/events".format(NAMESPACE)
+                response = requests.post(api_url, json=event_data, headers=headers, verify=CA_CERT, timeout=10)
+
+                if response.status_code == 201:
+                    self._respond(200, {"status": "event_produced", "event_name": event_name})
+                else:
+                    self._respond(502, {"error": "API call failed", "status_code": response.status_code, "body": response.text})
+            except Exception as e:
+                self._respond(500, {"error": str(e)})
+
+    if __name__ == '__main__':
+        server = HTTPServer(('0.0.0.0', 8080), EventProducer)
+        print("Event Producer starting on port 8080...")
+        server.serve_forever()
+EOF
+
+oc apply -f event-producer-configmap.yaml
+cat > event-producer-deployment.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-producer
+  namespace: event-driven-secure
+  labels:
+    app: event-producer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: event-producer
+  template:
+    metadata:
+      labels:
+        app: event-producer
+    spec:
+      serviceAccountName: event-producer-sa
+      containers:
+      - name: event-producer
+        image: registry.access.redhat.com/ubi8/python-39:latest
+        ports:
+        - containerPort: 8080
+        command: ["/bin/bash", "-c"]
+        args:
+        - "pip install --user requests && python3 /app/producer.py"
+        volumeMounts:
+        - name: producer-code
+          mountPath: /app
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+      volumes:
+      - name: producer-code
+        configMap:
+          name: event-producer-code
+EOF
+
+oc apply -f event-producer-deployment.yaml
+
+cat > event-producer-service.yaml << 'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: event-producer-service
+  namespace: event-driven-secure
+spec:
+  selector:
+    app: event-producer
+  ports:
+  - protocol: TCP
+    port: 8080
+    targetPort: 8080
+  type: ClusterIP
+EOF
+
+oc apply -f event-producer-service.yaml
+
+oc rollout status deployment/event-producer --timeout=120s
+oc get pods -l app=event-producer
+Deliverable: oc get pods -l app=event-producer shows one pod in Running state with 1/1 ready containers.
+
+Step 2.2: Produce Events, Then Deploy the Event Consumer
+Because the consumer's /consume endpoint watches for new events with a timeout, you must produce at least one event before calling it, otherwise the watch will legitimately time out with zero results.
+
+# Produce a few events first so the consumer has something to observe
+oc exec deployment/event-producer -- curl -s http://localhost:8080/health
+oc exec deployment/event-producer -- curl -s http://localhost:8080/produce
+oc exec deployment/event-producer -- curl -s http://localhost:8080/produce
+oc exec deployment/event-producer -- curl -s http://localhost:8080/produce
+Deliverable: Each /produce call returns JSON similar to {"status": "event_produced", "event_name": "custom-event-..."}.
+
+Now deploy the consumer:
+
+cat > event-consumer-configmap.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: event-consumer-code
+  namespace: event-driven-secure
+data:
+  consumer.py: |
+    import os
+    import json
+    from datetime import datetime
+    import requests
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    NAMESPACE = open('/var/run/secrets/kubernetes.io/serviceaccount/namespace').read().strip()
+    CA_CERT = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+    TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token'
+
+    def get_token():
+        with open(TOKEN_PATH, 'r') as f:
+            return f.read().strip()
+
+    class EventConsumer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/health':
+                self._respond(200, {"status": "healthy"})
+            elif self.path == '/events':
+                self.get_events()
+            elif self.path == '/consume':
+                self.consume_events()
+            else:
+                self._respond(404, {"error": "not found"})
+
+        def _respond(self, code, payload):
+            self.send_response(code)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def get_events(self):
+            try:
+                token = get_token()
+                headers = {"Authorization": "Bearer {}".format(token)}
+                api_url = "https://kubernetes.default.svc/api/v1/namespaces/{}/events".format(NAMESPACE)
+                response = requests.get(api_url, headers=headers, verify=CA_CERT, timeout=10)
+
+                if response.status_code == 200:
+                    items = response.json().get('items', [])
+                    filtered = [
+                        {"name": e['metadata']['name'], "message": e.get('message', ''), "timestamp": e.get('firstTimestamp', '')}
+                        for e in items if e.get('reason') == 'EventProduced'
+                    ]
+                    self._respond(200, {"events": filtered, "count": len(filtered)})
+                else:
+                    self._respond(502, {"error": "API call failed", "status_code": response.status_code})
+            except Exception as e:
+                self._respond(500, {"error": str(e)})
+
+        def consume_events(self):
+            try:
+                token = get_token()
+                headers = {"Authorization": "Bearer {}".format(token)}
+                api_url = "https://kubernetes.default.svc/api/v1/namespaces/{}/events?watch=true&timeoutSeconds=15".format(NAMESPACE)
+                response = requests.get(api_url, headers=headers, verify=CA_CERT, stream=True, timeout=20)
+
+                consumed = []
+                for line in response.iter_lines():
+                    if line:
+                        try:
+                            event_data = json.loads(line.decode('utf-8'))
+                            obj = event_data.get('object', {})
+                            if event_data.get('type') == 'ADDED' and obj.get('reason') == 'EventProduced':
+                                consumed.append({
+                                    "name": obj['metadata']['name'],
+                                    "message": obj.get('message', ''),
+                                    "consumed_at": datetime.now().isoformat()
+                                })
+                                if len(consumed) >= 5:
+                                    break
+                        except json.JSONDecodeError:
+                            continue
+
+                if not consumed:
+                    self._respond(200, {"consumed_events": [], "note": "No new events observed during the 15 second watch window. Produce an event first, then retry."})
+                else:
+                    self._respond(200, {"consumed_events": consumed})
+            except Exception as e:
+                self._respond(500, {"error": str(e)})
+
+    if __name__ == '__main__':
+        server = HTTPServer(('0.0.0.0', 8081), EventConsumer)
+        print("Event Consumer starting on port 8081...")
+        server.serve_forever()
+EOF
+
+oc apply -f event-consumer-configmap.yaml
+cat > event-consumer-deployment.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: event-consumer
+  namespace: event-driven-secure
+  labels:
+    app: event-consumer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: event-consumer
+  template:
+    metadata:
+      labels:
+        app: event-consumer
+    spec:
+      serviceAccountName: event-consumer-sa
+      containers:
+      - name: event-consumer
+        image: registry.access.redhat.com/ubi8/python-39:latest
+        ports:
+        - containerPort: 8081
+        command: ["/bin/bash", "-c"]
+        args:
+        - "pip install --user requests && python3 /app/consumer.py"
+        volumeMounts:
+        - name: consumer-code
+          mountPath: /app
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+      volumes:
+      - name: consumer-code
+        configMap:
+          name: event-consumer-code
+EOF
+
+oc apply -f event-consumer-deployment.yaml
+
+cat > event-consumer-service.yaml << 'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: event-consumer-service
+  namespace: event-driven-secure
+spec:
+  selector:
+    app: event-consumer
+  ports:
+  - protocol: TCP
+    port: 8081
+    targetPort: 8081
+  type: ClusterIP
+EOF
+
+oc apply -f event-consumer-service.yaml
+
+oc rollout status deployment/event-consumer --timeout=120s
+Step 2.3: Test Read Access and the Watch Endpoint
+# Confirm the consumer can list events it produced
+oc exec deployment/event-consumer -- curl -s http://localhost:8081/events
+
+# Produce one more event, then immediately consume so the watch has data
+oc exec deployment/event-producer -- curl -s http://localhost:8080/produce
+oc exec deployment/event-consumer -- curl -s http://localhost:8081/consume
+Deliverable: /events returns a JSON object with a non-empty events array and a count greater than zero. /consume, when run shortly after producing an event, returns a consumed_events array containing at least one entry; if it returns the note field instead, it means no event arrived inside the 15 second window and you should produce another event and retry.
+
+Expected Result for Task 2: Producer and consumer pods run under their own service accounts, each authenticates to the Kubernetes API using its mounted token, and RBAC permissions are enforced (producer can create events, consumer can only read them).
+
+Task 3: Secure Inter-Service Communication and Security Monitoring
+Step 3.1: Deploy an API Gateway for Inter-Service Communication
+The gateway uses the event-monitor-sa service account and proxies requests to the producer and consumer over internal cluster networking, so external clients never talk to those pods directly.
+
+cat > api-gateway-configmap.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-gateway-code
+  namespace: event-driven-secure
+data:
+  gateway.py: |
+    import os
+    import json
+    import requests
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    PRODUCER_URL = os.environ.get('PRODUCER_SERVICE_URL')
+    CONSUMER_URL = os.environ.get('CONSUMER_SERVICE_URL')
+
+    class APIGateway(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/health':
+                self._respond(200, {"status": "API Gateway healthy"})
+            elif self.path == '/api/produce':
+                self._proxy(PRODUCER_URL + '/produce')
+            elif self.path == '/api/consume':
+                self._proxy(CONSUMER_URL + '/consume', timeout=20)
+            elif self.path == '/api/events':
+                self._proxy(CONSUMER_URL + '/events')
+            else:
+                self._respond(404, {"error": "endpoint not found"})
+
+        def _respond(self, code, payload):
+            self.send_response(code)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def _proxy(self, url, timeout=10):
+            try:
+                response = requests.get(url, timeout=timeout)
+                self.send_response(response.status_code)
+                self.send_header('Content-type', 'application/json')
+                self.end_headers()
+                self.wfile.write(response.content)
+            except Exception as e:
+                self._respond(502, {"error": "upstream request failed", "detail": str(e)})
+
+    if __name__ == '__main__':
+        server = HTTPServer(('0.0.0.0', 8082), APIGateway)
+        print("API Gateway starting on port 8082...")
+        server.serve_forever()
+EOF
+
+oc apply -f api-gateway-configmap.yaml
+cat > api-gateway-deployment.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: event-driven-secure
+  labels:
+    app: api-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: api-gateway
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+    spec:
+      serviceAccountName: event-monitor-sa
+      containers:
+      - name: api-gateway
+        image: registry.access.redhat.com/ubi8/python-39:latest
+        ports:
+        - containerPort: 8082
+        env:
+        - name: PRODUCER_SERVICE_URL
+          value: "http://event-producer-service:8080"
+        - name: CONSUMER_SERVICE_URL
+          value: "http://event-consumer-service:8081"
+        command: ["/bin/bash", "-c"]
+        args:
+        - "pip install --user requests && python3 /app/gateway.py"
+        volumeMounts:
+        - name: gateway-code
+          mountPath: /app
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+      volumes:
+      - name: gateway-code
+        configMap:
+          name: api-gateway-code
+EOF
+
+oc apply -f api-gateway-deployment.yaml
+
+cat > api-gateway-service.yaml << 'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway-service
+  namespace: event-driven-secure
+spec:
+  selector:
+    app: api-gateway
+  ports:
+  - protocol: TCP
+    port: 8082
+    targetPort: 8082
+  type: ClusterIP
+EOF
+
+oc apply -f api-gateway-service.yaml
+
+oc rollout status deployment/api-gateway --timeout=120s
+
+# Expose the gateway externally
+oc expose service api-gateway-service --name=api-gateway-route
+GATEWAY_URL=$(oc get route api-gateway-route -o jsonpath='{.spec.host}')
+echo "API Gateway URL: http://$GATEWAY_URL"
+Deliverable: curl -s http://$GATEWAY_URL/health returns {"status": "API Gateway healthy"} and curl -s http://$GATEWAY_URL/api/produce returns a successful event_produced response proxied from the producer pod.
+
+Step 2.4: Deploy the Security Monitor
+This component uses event-monitor-sa's RBAC permissions (read-only access to events, pods, and deployments) to audit the namespace and produce a security report.
+
+cat > security-monitor-configmap.yaml << 'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: security-monitor-code
+  namespace: event-driven-secure
+data:
+  monitor.py: |
+    import json
+    import requests
+    from datetime import datetime
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    NAMESPACE = open('/var/run/secrets/kubernetes.io/serviceaccount/namespace').read().strip()
+    CA_CERT = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+    TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token'
+    API_BASE = 'https://kubernetes.default.svc'
+
+    def get_token():
+        with open(TOKEN_PATH, 'r') as f:
+            return f.read().strip()
+
+    def auth_headers():
+        return {"Authorization": "Bearer {}".format(get_token())}
+
+    class SecurityMonitor(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/health':
+                self._respond(200, {"status": "Security Monitor healthy"})
+            elif self.path == '/security-status':
+                self.check_security_status()
+            elif self.path == '/audit-log':
+                self.get_audit_log()
+            else:
+                self._respond(404, {"error": "not found"})
+
+        def _respond(self, code, payload):
+            self.send_response(code)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def check_security_status(self):
+            try:
+                headers = auth_headers()
+                pods_url = "{}/api/v1/namespaces/{}/pods".format(API_BASE, NAMESPACE)
+                response = requests.get(pods_url, headers=headers, verify=CA_CERT, timeout=10)
+
+                if response.status_code != 200:
+                    self._respond(502, {"error": "API call failed", "status_code": response.status_code})
+                    return
+
+                pods = response.json().get('items', [])
+                report = []
+                for pod in pods:
+                    pod_name = pod['metadata']['name']
+                    service_account = pod['spec'].get('serviceAccountName', 'default')
+                    containers = pod['spec'].get('containers', [])
+                    non_root_enforced = all(
+                        c.get('securityContext', {}).get('runAsNonRoot', False) for c in containers
+                    )
+                    priv_escalation_blocked = all(
+                        c.get('securityContext', {}).get('allowPrivilegeEscalation', True) is False
+                        for c in containers
+                    )
+                    report.append({
+                        "pod": pod_name,
+                        "service_account": service_account,
+                        "runs_as_non_root": non_root_enforced,
+                        "privilege_escalation_blocked": priv_escalation_blocked,
+                        "phase": pod['status'].get('phase', 'Unknown')
+                    })
+
+                self._respond(200, {
+                    "checked_at": datetime.now().isoformat(),
+                    "namespace": NAMESPACE,
+                    "pod_count": len(report),
+                    "pods": report
+                })
+            except Exception as e:
+                self._respond(500, {"error": str(e)})
+
+        def get_audit_log(self):
+            try:
+                headers = auth_headers()
+                events_url = "{}/api/v1/namespaces/{}/events".format(API_BASE, NAMESPACE)
+                response = requests.get(events_url, headers=headers, verify=CA_CERT, timeout=10)
+
+                if response.status_code != 200:
+                    self._respond(502, {"error": "API call failed", "status_code": response.status_code})
+                    return
+
+                items = response.json().get('items', [])
+                audit_entries = sorted(
+                    [
+                        {
+                            "name": e['metadata']['name'],
+                            "reason": e.get('reason', ''),
+                            "message": e.get('message', ''),
+                            "source_component": e.get('source', {}).get('component', 'unknown'),
+                            "timestamp": e.get('lastTimestamp', e.get('firstTimestamp', ''))
+                        }
+                        for e in items
+                    ],
+                    key=lambda x: x['timestamp']
+                )
+
+                self._respond(200, {
+                    "namespace": NAMESPACE,
+                    "entry_count": len(audit_entries),
+                    "audit_log": audit_entries
+                })
+            except Exception as e:
+                self._respond(500, {"error": str(e)})
+
+    if __name__ == '__main__':
+        server = HTTPServer(('0.0.0.0', 8083), SecurityMonitor)
+        print("Security Monitor starting on port 8083...")
+        server.serve_forever()
+EOF
+
+oc apply -f security-monitor-configmap.yaml
+cat > security-monitor-deployment.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: security-monitor
+  namespace: event-driven-secure
+  labels:
+    app: security-monitor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: security-monitor
+  template:
+    metadata:
+      labels:
+        app: security-monitor
+    spec:
+      serviceAccountName: event-monitor-sa
+      containers:
+      - name: security-monitor
+        image: registry.access.redhat.com/ubi8/python-39:latest
+        ports:
+        - containerPort: 8083
+        command: ["/bin/bash", "-c"]
+        args:
+        - "pip install --user requests && python3 /app/monitor.py"
+        volumeMounts:
+        - name: monitor-code
+          mountPath: /app
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+      volumes:
+      - name: monitor-code
+        configMap:
+          name: security-monitor-code
+EOF
+
+oc apply -f security-monitor-deployment.yaml
+
+oc rollout status deployment/security-monitor --timeout=120s
+Step 2.5: Validate the Security Monitor and Overall RBAC Posture
+# Check security status of all pods in the namespace
+oc exec deployment/security-monitor -- curl -s http://localhost:8083/security-status
+
+# Retrieve the audit log of namespace events
+oc exec deployment/security-monitor -- curl -s http://localhost:8083/audit-log
+
+# Confirm the monitor cannot create events (it only has read permissions)
+oc auth can-i create events --as=system:serviceaccount:event-driven-secure:event-monitor-sa
+
+# Confirm the monitor can list pods and deployments
+oc auth can-i list pods --as=system:serviceaccount:event-driven-secure:event-monitor-sa
+oc auth can-i list deployments --as=system:serviceaccount:event-driven-secure:event-monitor-sa
+Deliverable: /security-status returns a JSON report listing each pod with service_account, runs_as_non_root: true, and privilege_escalation_blocked: true. /audit-log returns a JSON object with an audit_log array containing the EventProduced entries created in Task 2. The create events check returns no; the list pods and list deployments checks return yes.
+
+Expected Result for Task 3: The API gateway successfully proxies requests between services using internal cluster DNS, and the security monitor independently confirms both the pod-level security configuration (non-root, no privilege escalation) and the RBAC boundaries of each service account.
+
+Expected Outcomes
+Three purpose-built service accounts exist in event-driven-secure, each bound to a Role that grants only the permissions its component requires.
+Producer, consumer, gateway, and monitor pods run as non-root with privilege escalation disabled, authenticating to the Kubernetes API using their own mounted service account tokens rather than shared credentials.
+The security monitor can independently verify both pod security posture and RBAC scope, demonstrating a working defense-in-depth pattern for event-driven microservices.
+Troubleshooting
+Symptom: /produce, /events, or /security-status returns {"error": "..."} mentioning a 403 status code. Diagnostic hint: Run the relevant oc auth can-i command for that service account and verb/resource combination; the RoleBinding or Role may reference the wrong service account name or namespace.
+Symptom: oc exec deployment/<name> -- curl ... hangs or returns connection refused. Diagnostic hint: Check oc get pods and oc logs deployment/<name> â�� the container may still be running pip install, or the ConfigMap volume mount path may not match the path referenced in the command.
+Conclusion
+In this lab, you built a small but complete secure event-driven system on OpenShift, creating dedicated service accounts for a producer, consumer, and monitor component and binding each to a least-privilege Role through RBAC. You deployed applications that authenticate to the Kubernetes API using their own mounted service account tokens rather than shared credentials, routed traffic between services through an API gateway using internal cluster networking, and implemented a security monitor that independently audits both pod security context settings and RBAC permission boundaries. Along the way you verified authorization decisions directly with oc auth can-i, confirming that each component could do only what it was designed to do. From here, natural next steps include integrating OpenShift's audit logging for deeper forensic visibility, applying NetworkPolicies to restrict which pods can reach each service at the network layer, and exploring short-lived, automatically rotated service account tokens using the TokenRequest API instead of long-lived credentials.

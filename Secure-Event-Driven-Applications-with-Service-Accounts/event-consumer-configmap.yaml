@@ -1,0 +1,92 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: event-consumer-code
+  namespace: event-driven-secure
+data:
+  consumer.py: |
+    import os
+    import json
+    from datetime import datetime
+    import requests
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    NAMESPACE = open('/var/run/secrets/kubernetes.io/serviceaccount/namespace').read().strip()
+    CA_CERT = '/var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+    TOKEN_PATH = '/var/run/secrets/kubernetes.io/serviceaccount/token'
+
+    def get_token():
+        with open(TOKEN_PATH, 'r') as f:
+            return f.read().strip()
+
+    class EventConsumer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == '/health':
+                self._respond(200, {"status": "healthy"})
+            elif self.path == '/events':
+                self.get_events()
+            elif self.path == '/consume':
+                self.consume_events()
+            else:
+                self._respond(404, {"error": "not found"})
+
+        def _respond(self, code, payload):
+            self.send_response(code)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def get_events(self):
+            try:
+                token = get_token()
+                headers = {"Authorization": "Bearer {}".format(token)}
+                api_url = "https://kubernetes.default.svc/api/v1/namespaces/{}/events".format(NAMESPACE)
+                response = requests.get(api_url, headers=headers, verify=CA_CERT, timeout=10)
+
+                if response.status_code == 200:
+                    items = response.json().get('items', [])
+                    filtered = [
+                        {"name": e['metadata']['name'], "message": e.get('message', ''), "timestamp": e.get('firstTimestamp', '')}
+                        for e in items if e.get('reason') == 'EventProduced'
+                    ]
+                    self._respond(200, {"events": filtered, "count": len(filtered)})
+                else:
+                    self._respond(502, {"error": "API call failed", "status_code": response.status_code})
+            except Exception as e:
+                self._respond(500, {"error": str(e)})
+
+        def consume_events(self):
+            try:
+                token = get_token()
+                headers = {"Authorization": "Bearer {}".format(token)}
+                api_url = "https://kubernetes.default.svc/api/v1/namespaces/{}/events?watch=true&timeoutSeconds=15".format(NAMESPACE)
+                response = requests.get(api_url, headers=headers, verify=CA_CERT, stream=True, timeout=20)
+
+                consumed = []
+                for line in response.iter_lines():
+                    if line:
+                        try:
+                            event_data = json.loads(line.decode('utf-8'))
+                            obj = event_data.get('object', {})
+                            if event_data.get('type') == 'ADDED' and obj.get('reason') == 'EventProduced':
+                                consumed.append({
+                                    "name": obj['metadata']['name'],
+                                    "message": obj.get('message', ''),
+                                    "consumed_at": datetime.now().isoformat()
+                                })
+                                if len(consumed) >= 5:
+                                    break
+                        except json.JSONDecodeError:
+                            continue
+
+                if not consumed:
+                    self._respond(200, {"consumed_events": [], "note": "No new events observed during the 15 second watch window. Produce an event first, then retry."})
+                else:
+                    self._respond(200, {"consumed_events": consumed})
+            except Exception as e:
+                self._respond(500, {"error": str(e)})
+
+    if __name__ == '__main__':
+        server = HTTPServer(('0.0.0.0', 8081), EventConsumer)
+        print("Event Consumer starting on port 8081...")
+        server.serve_forever()

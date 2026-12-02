@@ -1,0 +1,13 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: event-producer-binding
+  namespace: event-driven-secure
+subjects:
+- kind: ServiceAccount
+  name: event-producer-sa
+  namespace: event-driven-secure
+roleRef:
+  kind: Role
+  name: event-producer-role
+  apiGroup: rbac.authorization.k8s.io
