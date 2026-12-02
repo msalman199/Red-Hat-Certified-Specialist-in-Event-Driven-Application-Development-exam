@@ -1,0 +1,696 @@
+Lab 15: Automating Event-Driven App Delivery with Tekton
+Objectives
+By the end of this lab, you will be able to:
+
+Set up and configure Tekton Pipelines on OpenShift for event-driven application delivery
+Create automated CI/CD pipelines for deploying Knative-based serverless services
+Implement event-driven triggers that automatically deploy applications based on code changes
+Configure pipeline resources, tasks, and triggers for continuous deployment
+Monitor and troubleshoot Tekton pipeline executions
+Integrate Git webhooks with Tekton for automated pipeline triggering
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Kubernetes and OpenShift concepts
+Familiarity with containerization and Docker
+Knowledge of Git version control system
+Understanding of CI/CD pipeline concepts
+Basic experience with YAML configuration files
+Familiarity with command-line interface operations
+Lab Environment Setup
+Ready-to-Use Cloud Machines: Al Nafi provides Linux-based cloud machines with OpenShift pre-installed. Simply click Start Lab to access your environment - no need to build your own VM or install additional software.
+
+Your lab environment includes:
+
+OpenShift cluster with admin access
+Pre-configured kubectl and oc CLI tools
+Git client and development tools
+Internet access for downloading container images
+Task 1: Set up Tekton Pipelines for Event-Driven App Delivery
+Subtask 1.1: Install Tekton Operators
+First, we'll install the necessary Tekton operators on your OpenShift cluster.
+
+Log into your OpenShift cluster:
+oc login -u admin -p admin https://api.cluster.local:6443
+Create a dedicated namespace for our lab:
+oc new-project tekton-lab
+oc project tekton-lab
+Install OpenShift Pipelines Operator (which includes Tekton):
+cat << EOF | oc apply -f -
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: openshift-pipelines-operator
+  namespace: openshift-operators
+spec:
+  channel: latest
+  name: openshift-pipelines-operator-rh
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+EOF
+Verify the operator installation:
+oc get pods -n openshift-pipelines
+Wait until all pods are in Running status before proceeding.
+
+Subtask 1.2: Install Knative Serving
+Since we're working with event-driven serverless applications, we need Knative Serving.
+
+Install the OpenShift Serverless Operator:
+cat << EOF | oc apply -f -
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: serverless-operator
+  namespace: openshift-operators
+spec:
+  channel: stable
+  name: serverless-operator
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+EOF
+Create KnativeServing instance:
+cat << EOF | oc apply -f -
+apiVersion: operator.knative.dev/v1beta1
+kind: KnativeServing
+metadata:
+  name: knative-serving
+  namespace: knative-serving
+spec: {}
+EOF
+Verify Knative installation:
+oc get pods -n knative-serving
+Subtask 1.3: Create Sample Application Repository
+We'll create a simple Node.js application that we'll deploy using our pipeline.
+
+Create application directory:
+mkdir -p ~/tekton-app
+cd ~/tekton-app
+Create a simple Node.js application:
+cat << EOF > app.js
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 8080;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Event-Driven App!',
+    timestamp: new Date().toISOString(),
+    version: process.env.APP_VERSION || '1.0.0'
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy' });
+});
+
+app.listen(port, () => {
+  console.log(\`Server running on port \${port}\`);
+});
+EOF
+Create package.json:
+cat << EOF > package.json
+{
+  "name": "tekton-event-app",
+  "version": "1.0.0",
+  "description": "Sample app for Tekton event-driven delivery",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "echo \"No tests specified\" && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  }
+}
+EOF
+Create Dockerfile:
+cat << EOF > Dockerfile
+FROM node:18-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install --production
+COPY . .
+EXPOSE 8080
+USER node
+CMD ["npm", "start"]
+EOF
+Subtask 1.4: Create Tekton Pipeline Resources
+Now we'll create the Tekton pipeline components.
+
+Create a Task for building the application:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: build-app
+  namespace: tekton-lab
+spec:
+  params:
+    - name: IMAGE
+      description: Name (reference) of the image to build.
+    - name: DOCKERFILE
+      description: Path to the Dockerfile to build.
+      default: ./Dockerfile
+  workspaces:
+    - name: source
+  steps:
+    - name: build-and-push
+      image: quay.io/buildah/stable:v1.23.1
+      workingDir: \$(workspaces.source.path)
+      script: |
+        buildah bud --format=oci --tls-verify=false --no-cache \
+          -f \$(params.DOCKERFILE) -t \$(params.IMAGE) .
+        buildah push --tls-verify=false \$(params.IMAGE) \
+          docker://\$(params.IMAGE)
+      volumeMounts:
+        - name: varlibcontainers
+          mountPath: /var/lib/containers
+      securityContext:
+        privileged: true
+  volumes:
+    - name: varlibcontainers
+      emptyDir: {}
+EOF
+Create a Task for deploying to Knative:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: deploy-knative
+  namespace: tekton-lab
+spec:
+  params:
+    - name: SERVICE_NAME
+      description: Name of the Knative service
+    - name: IMAGE
+      description: Container image to deploy
+    - name: NAMESPACE
+      description: Target namespace
+      default: tekton-lab
+  steps:
+    - name: deploy
+      image: quay.io/openshift/origin-cli:latest
+      script: |
+        cat << KSERVICE | oc apply -f -
+        apiVersion: serving.knative.dev/v1
+        kind: Service
+        metadata:
+          name: \$(params.SERVICE_NAME)
+          namespace: \$(params.NAMESPACE)
+        spec:
+          template:
+            metadata:
+              annotations:
+                autoscaling.knative.dev/minScale: "0"
+                autoscaling.knative.dev/maxScale: "10"
+            spec:
+              containers:
+                - image: \$(params.IMAGE)
+                  ports:
+                    - containerPort: 8080
+                  env:
+                    - name: APP_VERSION
+                      value: "v1.0.0"
+        KSERVICE
+        
+        echo "Waiting for service to be ready..."
+        oc wait --for=condition=Ready ksvc/\$(params.SERVICE_NAME) -n \$(params.NAMESPACE) --timeout=300s
+        
+        echo "Service URL:"
+        oc get ksvc \$(params.SERVICE_NAME) -n \$(params.NAMESPACE) -o jsonpath='{.status.url}'
+EOF
+Create the main Pipeline:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: event-driven-app-pipeline
+  namespace: tekton-lab
+spec:
+  params:
+    - name: APP_NAME
+      description: Application name
+      default: tekton-event-app
+    - name: GIT_URL
+      description: Git repository URL
+    - name: GIT_REVISION
+      description: Git revision
+      default: main
+    - name: IMAGE_NAME
+      description: Container image name
+  workspaces:
+    - name: shared-data
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+        kind: ClusterTask
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: \$(params.GIT_URL)
+        - name: revision
+          value: \$(params.GIT_REVISION)
+    
+    - name: build-image
+      taskRef:
+        name: build-app
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: IMAGE
+          value: \$(params.IMAGE_NAME)
+    
+    - name: deploy-app
+      taskRef:
+        name: deploy-knative
+      runAfter:
+        - build-image
+      params:
+        - name: SERVICE_NAME
+          value: \$(params.APP_NAME)
+        - name: IMAGE
+          value: \$(params.IMAGE_NAME)
+        - name: NAMESPACE
+          value: tekton-lab
+EOF
+Task 2: Automate the CI/CD Pipeline for Deploying Knative-based Services
+Subtask 2.1: Set up Git Repository and Webhooks
+Initialize Git repository for our application:
+cd ~/tekton-app
+git init
+git add .
+git commit -m "Initial commit of event-driven app"
+Create a simple Git server for testing (in production, you'd use GitHub, GitLab, etc.):
+# Create a bare repository to simulate a remote Git server
+mkdir -p ~/git-server/tekton-app.git
+cd ~/git-server/tekton-app.git
+git init --bare
+
+# Add this as remote to our app repository
+cd ~/tekton-app
+git remote add origin ~/git-server/tekton-app.git
+git push -u origin main
+Subtask 2.2: Create Event Triggers
+Create TriggerTemplate for pipeline execution:
+cat << EOF | oc apply -f -
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: event-driven-app-template
+  namespace: tekton-lab
+spec:
+  params:
+    - name: git-url
+      description: Git repository URL
+    - name: git-revision
+      description: Git revision
+      default: main
+    - name: app-name
+      description: Application name
+      default: tekton-event-app
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1beta1
+      kind: PipelineRun
+      metadata:
+        generateName: event-driven-app-run-
+        namespace: tekton-lab
+      spec:
+        pipelineRef:
+          name: event-driven-app-pipeline
+        params:
+          - name: APP_NAME
+            value: \$(tt.params.app-name)
+          - name: GIT_URL
+            value: \$(tt.params.git-url)
+          - name: GIT_REVISION
+            value: \$(tt.params.git-revision)
+          - name: IMAGE_NAME
+            value: image-registry.openshift-image-registry.svc:5000/tekton-lab/\$(tt.params.app-name):latest
+        workspaces:
+          - name: shared-data
+            volumeClaimTemplate:
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: 1Gi
+EOF
+Create TriggerBinding to extract data from events:
+cat << EOF | oc apply -f -
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: event-driven-app-binding
+  namespace: tekton-lab
+spec:
+  params:
+    - name: git-url
+      value: file:///home/user/git-server/tekton-app.git
+    - name: git-revision
+      value: main
+    - name: app-name
+      value: tekton-event-app
+EOF
+Create EventListener to receive webhook events:
+cat << EOF | oc apply -f -
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: event-driven-app-listener
+  namespace: tekton-lab
+spec:
+  serviceAccountName: pipeline
+  triggers:
+    - name: git-push-trigger
+      bindings:
+        - ref: event-driven-app-binding
+      template:
+        ref: event-driven-app-template
+EOF
+Create a Route to expose the EventListener:
+cat << EOF | oc apply -f -
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: event-listener-route
+  namespace: tekton-lab
+spec:
+  to:
+    kind: Service
+    name: el-event-driven-app-listener
+  port:
+    targetPort: http-listener
+EOF
+Subtask 2.3: Configure Service Account and Permissions
+Create service account with necessary permissions:
+oc create serviceaccount pipeline -n tekton-lab
+Grant required permissions:
+oc adm policy add-scc-to-user privileged -z pipeline -n tekton-lab
+oc adm policy add-role-to-user edit -z pipeline -n tekton-lab
+Create secret for image registry access:
+oc create secret docker-registry regcred \
+  --docker-server=image-registry.openshift-image-registry.svc:5000 \
+  --docker-username=pipeline \
+  --docker-password=$(oc whoami -t) \
+  -n tekton-lab
+
+oc secrets link pipeline regcred -n tekton-lab
+Subtask 2.4: Test the Automated Pipeline
+Get the EventListener URL:
+WEBHOOK_URL=$(oc get route event-listener-route -n tekton-lab -o jsonpath='{.spec.host}')
+echo "Webhook URL: http://$WEBHOOK_URL"
+Trigger the pipeline manually first:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: PipelineRun
+metadata:
+  name: manual-test-run
+  namespace: tekton-lab
+spec:
+  pipelineRef:
+    name: event-driven-app-pipeline
+  params:
+    - name: APP_NAME
+      value: tekton-event-app
+    - name: GIT_URL
+      value: file:///home/user/git-server/tekton-app.git
+    - name: GIT_REVISION
+      value: main
+    - name: IMAGE_NAME
+      value: image-registry.openshift-image-registry.svc:5000/tekton-lab/tekton-event-app:latest
+  workspaces:
+    - name: shared-data
+      volumeClaimTemplate:
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 1Gi
+EOF
+Monitor the pipeline execution:
+# Watch pipeline run status
+oc get pipelineruns -n tekton-lab -w
+
+# Get detailed logs
+oc logs -f $(oc get pipelinerun manual-test-run -n tekton-lab -o jsonpath='{.metadata.name}') -n tekton-lab
+Test the deployed application:
+# Wait for the service to be ready
+oc wait --for=condition=Ready ksvc/tekton-event-app -n tekton-lab --timeout=300s
+
+# Get the service URL
+SERVICE_URL=$(oc get ksvc tekton-event-app -n tekton-lab -o jsonpath='{.status.url}')
+echo "Service URL: $SERVICE_URL"
+
+# Test the application
+curl $SERVICE_URL
+curl $SERVICE_URL/health
+Subtask 2.5: Set up Automated Event Triggering
+Create a simple webhook trigger script:
+cat << 'EOF' > ~/trigger-webhook.sh
+#!/bin/bash
+
+WEBHOOK_URL=$1
+if [ -z "$WEBHOOK_URL" ]; then
+    echo "Usage: $0 <webhook-url>"
+    exit 1
+fi
+
+# Simulate a Git push event
+curl -X POST \
+  -H "Content-Type: application/json" \
+  -d '{
+    "ref": "refs/heads/main",
+    "repository": {
+      "clone_url": "file:///home/user/git-server/tekton-app.git"
+    },
+    "head_commit": {
+      "id": "abc123",
+      "message": "Update application"
+    }
+  }' \
+  http://$WEBHOOK_URL
+
+echo "Webhook triggered!"
+EOF
+
+chmod +x ~/trigger-webhook.sh
+Test the webhook trigger:
+# Get the webhook URL
+WEBHOOK_URL=$(oc get route event-listener-route -n tekton-lab -o jsonpath='{.spec.host}')
+
+# Trigger the webhook
+~/trigger-webhook.sh $WEBHOOK_URL
+Monitor the triggered pipeline:
+# Watch for new pipeline runs
+oc get pipelineruns -n tekton-lab --sort-by=.metadata.creationTimestamp
+
+# Get the latest pipeline run
+LATEST_RUN=$(oc get pipelineruns -n tekton-lab --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1].metadata.name}')
+echo "Latest pipeline run: $LATEST_RUN"
+
+# Follow the logs
+tkn pipelinerun logs $LATEST_RUN -f -n tekton-lab
+Subtask 2.6: Implement Advanced Pipeline Features
+Create a pipeline with parallel tasks:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: advanced-event-pipeline
+  namespace: tekton-lab
+spec:
+  params:
+    - name: APP_NAME
+      description: Application name
+    - name: GIT_URL
+      description: Git repository URL
+    - name: IMAGE_NAME
+      description: Container image name
+  workspaces:
+    - name: shared-data
+  tasks:
+    - name: fetch-source
+      taskRef:
+        name: git-clone
+        kind: ClusterTask
+      workspaces:
+        - name: output
+          workspace: shared-data
+      params:
+        - name: url
+          value: \$(params.GIT_URL)
+    
+    - name: run-tests
+      taskRef:
+        name: npm
+        kind: ClusterTask
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: ARGS
+          value: ["test"]
+    
+    - name: security-scan
+      taskRef:
+        name: npm
+        kind: ClusterTask
+      runAfter:
+        - fetch-source
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: ARGS
+          value: ["audit"]
+    
+    - name: build-image
+      taskRef:
+        name: build-app
+      runAfter:
+        - run-tests
+        - security-scan
+      workspaces:
+        - name: source
+          workspace: shared-data
+      params:
+        - name: IMAGE
+          value: \$(params.IMAGE_NAME)
+    
+    - name: deploy-app
+      taskRef:
+        name: deploy-knative
+      runAfter:
+        - build-image
+      params:
+        - name: SERVICE_NAME
+          value: \$(params.APP_NAME)
+        - name: IMAGE
+          value: \$(params.IMAGE_NAME)
+EOF
+Create a conditional deployment task:
+cat << EOF | oc apply -f -
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  name: conditional-deploy
+  namespace: tekton-lab
+spec:
+  params:
+    - name: ENVIRONMENT
+      description: Target environment (dev/staging/prod)
+    - name: SERVICE_NAME
+      description: Name of the service
+    - name: IMAGE
+      description: Container image
+  steps:
+    - name: deploy-to-environment
+      image: quay.io/openshift/origin-cli:latest
+      script: |
+        if [ "\$(params.ENVIRONMENT)" = "prod" ]; then
+          echo "Deploying to production with additional checks..."
+          # Add production-specific deployment logic
+          oc patch ksvc \$(params.SERVICE_NAME) -n tekton-lab \
+            --type='merge' -p='{"spec":{"template":{"metadata":{"annotations":{"autoscaling.knative.dev/minScale":"1"}}}}}'
+        else
+          echo "Deploying to \$(params.ENVIRONMENT) environment..."
+        fi
+        
+        echo "Deployment to \$(params.ENVIRONMENT) completed!"
+EOF
+Monitoring and Troubleshooting
+Common Issues and Solutions
+Pipeline fails with permission errors:
+# Check service account permissions
+oc describe sa pipeline -n tekton-lab
+
+# Add missing permissions
+oc adm policy add-scc-to-user anyuid -z pipeline -n tekton-lab
+Image build fails:
+# Check if buildah is working
+oc debug node/$(oc get nodes -o jsonpath='{.items[0].metadata.name}')
+# Inside the debug pod:
+chroot /host
+podman info
+Knative service not accessible:
+# Check service status
+oc get ksvc -n tekton-lab
+oc describe ksvc tekton-event-app -n tekton-lab
+
+# Check networking
+oc get svc -n tekton-lab
+oc get routes -n tekton-lab
+EventListener not receiving webhooks:
+# Check EventListener pod logs
+oc logs -l eventlistener=event-driven-app-listener -n tekton-lab
+
+# Verify route is accessible
+curl -I http://$(oc get route event-listener-route -n tekton-lab -o jsonpath='{.spec.host}')
+Monitoring Pipeline Execution
+Use Tekton CLI for better monitoring:
+# Install tkn CLI if not available
+curl -LO https://github.com/tektoncd/cli/releases/download/v0.32.0/tkn_0.32.0_Linux_x86_64.tar.gz
+tar xvzf tkn_0.32.0_Linux_x86_64.tar.gz
+sudo mv tkn /usr/local/bin/
+
+# List pipeline runs
+tkn pipelinerun list -n tekton-lab
+
+# Get pipeline run details
+tkn pipelinerun describe <pipelinerun-name> -n tekton-lab
+
+# Follow logs
+tkn pipelinerun logs <pipelinerun-name> -f -n tekton-lab
+Set up pipeline monitoring dashboard:
+# Create a simple monitoring script
+cat << 'EOF' > ~/monitor-pipelines.sh
+#!/bin/bash
+
+echo "=== Pipeline Runs Status ==="
+oc get pipelineruns -n tekton-lab --sort-by=.metadata.creationTimestamp
+
+echo -e "\n=== Knative Services ==="
+oc get ksvc -n tekton-lab
+
+echo -e "\n=== Recent Events ==="
+oc get events -n tekton-lab --sort-by=.lastTimestamp | tail -10
+EOF
+
+chmod +x ~/monitor-pipelines.sh
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Set up Tekton Pipelines on OpenShift for automating event-driven application delivery
+Created automated CI/CD pipelines that build, test, and deploy Knative-based serverless services
+Implemented event-driven triggers using Tekton Triggers to automatically respond to code changes
+Configured webhook integration to trigger pipelines based on Git events
+Deployed serverless applications using Knative Serving with automatic scaling capabilities
+Implemented advanced pipeline features including parallel execution and conditional deployments
+Why This Matters
+Event-driven application delivery with Tekton provides several key benefits:
+
+Automation: Reduces manual intervention and human errors in deployment processes
+Scalability: Knative services automatically scale based on demand, including scaling to zero
+Efficiency: Pipelines run only when triggered by actual events, optimizing resource usage
+Reliability: Consistent, repeatable deployment processes with built-in error handling
+Observability: Comprehensive logging and monitoring of pipeline executions
+Next Steps
+To further enhance your event-driven delivery pipeline, consider:
+
+Implementing multi-environment deployments with approval gates
+Adding comprehensive testing stages including integration and performance tests
+Integrating security scanning and compliance checks
+Setting up monitoring and alerting for pipeline failures
+Implementing GitOps practices with ArgoCD or Flux
+Adding canary deployments and blue-green deployment strategies
+This lab has provided you with the foundational knowledge and practical experience needed for the Red Hat Certified Specialist in Event-Driven Application Development exam, specifically focusing on automating serverless application delivery using open-source tools in OpenShift environments.
